@@ -1,0 +1,10 @@
+.git
+.gitignore
+*.env
+*.key
+*.pem
+*.crt
+*.log
+*.test
+coverage.out
+tmp/

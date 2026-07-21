@@ -1,0 +1,247 @@
+# Sub2API Model Router
+
+This service exposes one OpenAI-compatible endpoint and selects a Sub2API group
+key from an exact model whitelist. It does not store or discover credentials.
+
+## Layout
+
+```text
+gateway/
+├── Dockerfile           # multi-stage static build for local Compose
+├── .dockerignore        # excludes credentials and build artifacts
+├── admin.go              # redacted Admin API and exact-route preview
+├── admin_test.go         # Admin state, auth, and embedded-Web tests
+├── config.go             # JSON and environment configuration
+├── gateway.go            # routing, model cache, proxy, and admin refresh
+├── main.go               # HTTP server lifecycle
+├── request_filter.go     # Anthropic-specific request compatibility filter
+├── request_store.go      # bounded in-memory request summaries
+├── web_embed.go          # embedded Admin static-file boundary
+├── web/                  # dependency-free dashboard HTML, CSS, and JS
+├── gateway_test.go       # proxy and cache regression tests
+├── request_filter_test.go # request filter regression tests
+└── router.json           # non-secret exact model routing policy
+```
+
+`gateway.go` owns the data path. `config.go` owns model-to-group policy and
+secret resolution. `admin.go` only builds redacted snapshots from those two
+owners, while `request_store.go` keeps at most 200 summaries in process memory.
+The boundary is deliberate: routing never reads local databases or live service
+files. The Web layer never receives request bodies or Sub2API group keys; the
+local-only client-config endpoint exposes only the Gateway router token after a
+same-origin dashboard POST so it can be copied into CC Switch.
+
+## Configuration
+
+`GATEWAY_CONFIG` optionally points to a JSON file. Without it, the service loads
+`router.json` from its working directory, then falls back to built-in defaults.
+Direct runs listen on `127.0.0.1:4000` and forward to
+`http://127.0.0.1:8080`; Compose overrides the container listener to `:4000`
+while publishing only the host loopback address.
+
+Environment overrides:
+
+```text
+GATEWAY_LISTEN_ADDR
+GATEWAY_UPSTREAM_URL
+GATEWAY_ROUTER_TOKEN
+ROUTER_TOKEN                  # local compatibility alias
+GATEWAY_MODEL_CACHE_TTL_SECONDS
+GATEWAY_MODEL_FETCH_TIMEOUT_SECONDS
+GATEWAY_MODEL_CACHE_RETENTION_SECONDS
+SUB2API_KEY_GPT
+SUB2API_KEY_CLAUDE
+SUB2API_KEY_GROK
+SUB2API_KEY_DEEPSEEK
+SUB2API_KEY_GEMINI
+```
+
+Keys stay in process memory. Health and refresh responses report only whether a
+group key is configured. The router token is returned only by the local
+`POST /admin/api/client-config` dashboard endpoint with `Cache-Control: no-store`;
+it is never included in overview, health, request history, or logs.
+
+Groups are not discovered from Sub2API. `router.json` is the routing-policy source
+for group IDs, key environment names, platforms, display names, and exact model
+whitelists. Refreshing the catalog queries only those configured groups and does
+not add, remove, or rename groups after Sub2API changes. Update `router.json` and
+restart/rebuild the service when routing policy changes.
+
+The current configuration has one shared Sub2API upstream. A CPA/CLIProxyAPI or
+other OpenAI-compatible service is not a drop-in group today because each group
+does not yet own an independent upstream URL, adapter, and group-header policy.
+
+## Docker Deployment
+
+The live service is started by `../deploy/docker-compose.yml`. It publishes only
+`127.0.0.1:4000`, joins the external network
+`sub2api_sub2api-network`, and overrides the container-side upstream to
+`http://sub2api:8080`.
+
+Host secrets live in `../deploy/.env`. The file must remain mode `600` and holds
+the client-facing `ROUTER_TOKEN` plus one Sub2API key for each configured group.
+CC Switch receives only `ROUTER_TOKEN`; the five group keys never leave the
+Gateway runtime.
+
+## Endpoints
+
+- `GET /health`: redacted runtime and cache state; `ready=true` requires at
+  least one currently routable cached model. The container healthcheck requires
+  only `ready=true`; individual group failures remain visible as
+  `status=degraded` without incorrectly marking the whole router container down.
+- `GET /v1/models`: authenticated cached union of upstream model lists
+  intersected with each group's exact whitelist.
+- `POST /v1/responses`: authenticated model-selected proxy with upstream
+  authorization.
+- `POST /v1/chat/completions`: authenticated model-selected proxy with upstream
+  authorization.
+- `GET /admin`: embedded local operations dashboard.
+- `GET /admin/api/overview`: redacted configuration, catalog, group, and route
+  snapshot; does not trigger an upstream refresh.
+- `GET /admin/api/requests`: newest-first in-memory request summaries; accepts a
+  `limit` from 1 to 200.
+- `POST /admin/api/resolve`: same-origin exact-route preview for Responses or
+  Chat Completions.
+- `POST /admin/api/refresh`: same-origin dashboard refresh; no bearer token is
+  requested from the user.
+- `POST /admin/api/client-config`: same-origin, no-store CC Switch settings,
+  including the Gateway router token for local display/copy.
+- `POST /admin/refresh`: reload configuration and force the model cache to
+  refresh; requires `Authorization: Bearer $GATEWAY_ROUTER_TOKEN`.
+
+Request bodies and paths are forwarded byte-for-byte except that
+`POST /v1/responses` requests routed to Anthropic groups drop hosted search
+tools unsupported by the configured Claude upstream; ordinary function tools
+and all Chat Completions requests remain intact. SSE responses are flushed as
+chunks arrive; logs include `group`, `model`, `status`, `ttfb_ms`, `ttft_ms`,
+and `total_ms` without request content or credentials. Timers start after
+Gateway authentication and before the request body is read. An SSE
+`response.completed` or `[DONE]` frame is terminal, so a client cancellation
+after that frame remains a completed request; interruption before a terminal
+frame remains an error. A failed group retains its last successful model
+directory for 24 hours.
+
+## Web Dashboard
+
+Open `http://127.0.0.1:4000/admin`. The dashboard separates four facts that
+must not be collapsed into one health flag:
+
+1. `key_configured`: the group credential is loaded.
+2. `directory_fetch_ok`: the latest `/v1/models` request succeeded.
+3. `cached_available`: a current or retained catalog can route the model.
+4. `last_request`: an observed proxy request and its status/TTFB/TTFT/total.
+
+`catalog_state=retained` means the latest directory request failed while a
+previous successful catalog is still inside the 24-hour retention window. A
+model can therefore be configured and discovered without having a recent
+successful inference sample.
+
+The route table labels only a model with a complete HTTP 2xx response observed
+within the last 60 minutes as `实测可用`. An older success becomes
+`历史通过 · 待复测` and enters the attention filter. A configured and discovered
+model without an observed inference is `待实测`; a missing key, unavailable
+cache, or missing catalog entry is `不可路由`. Directory discovery is never
+presented as inference success.
+
+Overview and redacted request summaries are read-only. Dashboard POSTs for route
+preview, directory refresh, and client configuration require both the exact page
+origin and the `X-Gateway-Admin: dashboard` marker. The Web refresh action does
+not ask for a token. The CC Switch panel loads the router token into page memory,
+keeps it masked by default, and provides show/hide and copy controls; it is not
+stored in `sessionStorage` or another browser store. Admin responses disable
+caching, framing, cross-origin script loading, and referrer leakage.
+
+The panel can open a `ccswitch://v1/import` deep link that adds a new, disabled
+Codex provider instead of replacing or activating an existing provider. The deep
+link carries the endpoint, router token, default model, and Responses format. It
+does not carry the full `modelCatalog`; fetch and save the Gateway model list in
+CC Switch after importing.
+
+Each Group label uses `#<id>` for the Sub2API Group ID sent upstream in
+`X-Gateway-Group-ID`. A failed directory refresh such as HTTP 401 is shown as an
+upstream rejection; when a prior successful catalog is still retained, the group
+can remain routable while the page clearly marks that the catalog is cached.
+
+Request summaries are process-local and bounded to 200 entries and 512 bytes
+per model ID. A container restart clears them. Each entry contains only
+timestamp, request ID, endpoint,
+model, group identity, upstream status, streaming flag, TTFB, visible-text TTFT,
+total time, and a classified error code.
+
+### Anthropic hosted-search compatibility
+
+Codex Responses requests normally include `{"type":"web_search"}`. Sub2API
+converts that entry to Anthropic's hosted `web_search_20250305` tool, but the
+current Claude upstream rejects that hosted tool with HTTP 422. The same full
+request succeeds when the search entry is absent.
+
+For `POST /v1/responses` routed to a group whose platform is `anthropic`, the
+Gateway removes tools whose exact type is `web_search`,
+`web_search_20250305`, or `google_search`. Other tools keep their order and
+content. If no tools remain, both `tools` and `tool_choice` are removed; if
+`tool_choice` targets a removed search tool, only that choice is removed. A
+valid choice for a retained function remains intact.
+
+This exception is endpoint- and platform-scoped. GPT, Grok, and DeepSeek
+request bodies are unchanged, ordinary Claude function or namespace tools are
+preserved, and Chat Completions requests are forwarded byte-for-byte.
+
+## Run
+
+```sh
+cd gateway
+go test ./...
+GATEWAY_CONFIG=router.json go run .
+```
+
+The routing file contains no credentials. Set group keys and the router token in
+the environment before starting the service.
+
+For the live Compose service:
+
+```sh
+ROUTER_ROOT=/Users/Totoro/Documents/Codex/2026-07-19/cc-stitch-deepseek-sub2api
+test "$(stat -f '%Lp' "$ROUTER_ROOT/deploy/.env")" = 600
+docker compose --env-file "$ROUTER_ROOT/deploy/.env" \
+  -f "$ROUTER_ROOT/deploy/docker-compose.yml" up -d --build
+curl --noproxy '*' -fsS http://127.0.0.1:4000/health | jq '{
+  status, ready, upstream_url,
+  model_count:.model_cache.model_count,
+  groups:[.groups[] | {id,name,available,cached_models}]
+}'
+```
+
+## Live Snapshot
+
+Verified on 2026-07-21 at 17:56 CST:
+
+- Sub2API's Compose image remains pinned to `weishaw/sub2api:0.1.161`, while the
+  running container binary reports `0.1.162`
+  (`27f094e0960ebd8e52de7ff7e763c6fec2ff4057`). `docker diff` shows
+  `/app/sub2api` changed and `/app/sub2api.backup` added, so this is an online
+  update in the container writable layer rather than a Compose upgrade.
+- The Gateway runs as `cc-stitch-router:0.3.0`
+  (`sha256:51d5a01d954f9c093f686929dc579a4bad8576714d4709cc4df0b454a04480b0`),
+  is bound only to `127.0.0.1:4000`, is attached to
+  `sub2api_sub2api-network`, is container-healthy, and has restart count 0.
+- `router.json` currently defines five static routes: GPT `#12`, Claude `#13`,
+  Grok `#14`, DeepSeek `#15`, and Gemini `#16`. A refresh does not discover
+  these groups; it only refreshes the groups already present in that file.
+- Claude `#13` is intentionally disabled in Sub2API and its directory request
+  returns `upstream_http_401`. Gateway service state is therefore
+  `status=degraded`, while `ready=true` and the Docker container remains healthy
+  because the other groups are routable.
+- The authenticated directory contains 24 models: 12 GPT, 0 Claude, 1 Grok,
+  2 DeepSeek, and 9 Gemini. This count is an observed snapshot, not a configured
+  invariant; the exposed directory is the intersection of each exact whitelist
+  and its latest successful Sub2API `/v1/models` response.
+
+The TTFT values below are a historical `0.2.1` baseline captured before Claude
+was disabled and before Gemini was added. A four-model streaming smoke recorded
+visible-text TTFT of 1600 ms for GPT, 2610 ms for Claude, 6882 ms for Grok, and
+936 ms for DeepSeek; the same requests measured externally at 1641 ms, 2624 ms,
+6897 ms, and 948 ms respectively. A fresh request from the Codex binary bundled
+with ChatGPT `0.145.0-alpha.18`, with no search override, completed with exit 0
+and output `OK`; Gateway group 13 returned HTTP 200 with TTFB 5478 ms and TTFT
+5574 ms. These measurements describe that earlier test window, not the current
+Claude-disabled runtime.

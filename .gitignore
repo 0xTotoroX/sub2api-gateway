@@ -1,0 +1,29 @@
+# macOS and editors
+.DS_Store
+.idea/
+.vscode/
+
+# Local backups and third-party source checkouts
+backups/
+work/
+
+# Runtime secrets and state
+deploy/.env
+deploy/.env.*
+!deploy/.env.example
+deploy/data/
+deploy/logs/
+
+# Local build and test outputs
+gateway/sub2api-model-router
+gateway/coverage.out
+*.test
+*.out
+
+# Sensitive database/archive formats are never source artifacts
+*.db
+*.sqlite
+*.sqlite3
+*.pg_dump
+*.pem
+*.key
