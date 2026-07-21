@@ -1,0 +1,87 @@
+{
+  "listen_addr": "127.0.0.1:4000",
+  "upstream_url": "http://127.0.0.1:8080",
+  "router_token_env": "GATEWAY_ROUTER_TOKEN",
+  "model_cache_ttl_seconds": 300,
+  "model_fetch_timeout_seconds": 15,
+  "model_cache_retention_seconds": 86400,
+  "max_body_bytes": 8388608,
+  "groups": [
+    {
+      "id": 12,
+      "name": "gpt",
+      "platform": "openai",
+      "key_env": "SUB2API_KEY_GPT",
+      "models": [
+        "gpt-5.6",
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+        "gpt-5.6-luna",
+        "gpt-5.5",
+        "gpt-5.4",
+        "gpt-5.4-mini",
+        "gpt-5.3-codex-spark",
+        "codex-auto-review",
+        "gpt-5.2",
+        "gpt-image-1",
+        "gpt-image-1.5",
+        "gpt-image-2"
+      ]
+    },
+    {
+      "id": 13,
+      "name": "claude",
+      "platform": "anthropic",
+      "key_env": "SUB2API_KEY_CLAUDE",
+      "models": [
+        "claude-opus-4-5",
+        "claude-opus-4-6",
+        "claude-opus-4-7",
+        "claude-opus-4-8",
+        "claude-haiku-4-5",
+        "claude-sonnet-4-6",
+        "claude-opus-4-5-20251101",
+        "claude-haiku-4-5-20251001",
+        "claude-sonnet-4-5-20250929",
+        "claude-opus-4-5-20251101-thinking",
+        "claude-sonnet-4-5-20250929-thinking"
+      ]
+    },
+    {
+      "id": 14,
+      "name": "grok",
+      "platform": "grok",
+      "key_env": "SUB2API_KEY_GROK",
+      "models": [
+        "grok-4.5"
+      ]
+    },
+    {
+      "id": 15,
+      "name": "deepseek",
+      "platform": "openai",
+      "key_env": "SUB2API_KEY_DEEPSEEK",
+      "models": [
+        "deepseek-v4-flash",
+        "deepseek-v4-pro"
+      ]
+    },
+    {
+      "id": 16,
+      "name": "gemini",
+      "platform": "gemini",
+      "key_env": "SUB2API_KEY_GEMINI",
+      "models": [
+        "gemini-2.0-flash",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-image",
+        "gemini-2.5-pro",
+        "gemini-3.5-flash",
+        "gemini-3-flash-preview",
+        "gemini-3-pro-preview",
+        "gemini-3.1-pro-preview",
+        "gemini-3.1-flash-image"
+      ]
+    }
+  ]
+}
