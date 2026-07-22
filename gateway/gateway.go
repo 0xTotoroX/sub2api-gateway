@@ -175,6 +175,13 @@ func (g *Gateway) StartBackgroundRefresh(ctx context.Context) {
 
 func (g *Gateway) routes() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		http.Redirect(w, r, "/admin", http.StatusFound)
+	})
 	mux.HandleFunc("GET /health", g.handleHealth)
 	mux.HandleFunc("GET /v1/models", g.handleModels)
 	mux.HandleFunc("POST /v1/responses", g.handleProxy)

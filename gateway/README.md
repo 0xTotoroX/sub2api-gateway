@@ -115,6 +115,7 @@ Gateway runtime.
   authorization.
 - `POST /v1/chat/completions`: authenticated model-selected proxy with upstream
   authorization.
+- `GET /`: redirects exactly to `/admin`; unknown paths remain 404.
 - `GET /admin`: embedded local operations dashboard.
 - `GET /admin/api/overview`: redacted configuration, catalog, group, and route
   snapshot; does not trigger an upstream refresh.
@@ -145,8 +146,11 @@ directory for 24 hours.
 
 ## Web Dashboard
 
-Open `http://127.0.0.1:4000/admin`. The dashboard separates four facts that
-must not be collapsed into one health flag:
+Open `http://127.0.0.1:4000/admin` (the root URL redirects there). The dashboard
+uses a compact, system-native visual hierarchy with light/dark themes and honors
+`prefers-reduced-motion`, `prefers-reduced-transparency`, and
+`prefers-contrast`. It separates four facts that must not be collapsed into one
+health flag:
 
 1. `key_configured`: the group credential is loaded.
 2. `directory_fetch_ok`: the latest `/v1/models` request succeeded.

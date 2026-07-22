@@ -33,8 +33,10 @@ Sub2API
 - 透明转发 HTTP/SSE，并记录 TTFB、可见文本 TTFT 和总耗时。
   Transparent HTTP/SSE forwarding with TTFB, visible-text TTFT, and total-time
   measurements.
-- 内嵌 Web 控制台：`http://127.0.0.1:4000/admin`。
-  Embedded Web console: `http://127.0.0.1:4000/admin`.
+- 内嵌 Apple 风格 Web 控制台，支持深色模式、降低动态效果、降低透明度和增强对比度偏好：`http://127.0.0.1:4000/admin`。
+  Embedded Apple-inspired Web console with dark mode, reduced-motion, reduced-transparency, and increased-contrast support: `http://127.0.0.1:4000/admin`.
+- 访问 `http://127.0.0.1:4000/` 会自动进入管理页面。
+  Opening `http://127.0.0.1:4000/` redirects to the Admin page.
 - Docker 只绑定宿主机回环地址，并把发布状态保存在命名卷中。
   Docker binds only to loopback and stores publication state in a named volume.
 

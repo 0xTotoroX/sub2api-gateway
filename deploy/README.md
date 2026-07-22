@@ -87,6 +87,13 @@ Open the Web console / 打开 Web 控制台：
 http://127.0.0.1:4000/admin
 ```
 
+The root URL `http://127.0.0.1:4000/` redirects to the same console. The
+container entrypoint repairs the named-volume directory ownership on every start,
+then runs the Gateway as the unprivileged `gateway` user.
+
+根地址 `http://127.0.0.1:4000/` 会跳转到同一控制台。容器每次启动时会先修复
+named volume 目录权限，再以非特权 `gateway` 用户运行 Gateway。
+
 ## Publication controls / 发布开关
 
 The Web console can publish or hide an entire Group and can independently switch

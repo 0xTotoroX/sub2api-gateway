@@ -306,6 +306,27 @@ func TestAdminClientConfigRejectsCrossOriginRequest(t *testing.T) {
 	}
 }
 
+func TestRootRedirectsToAdminWithoutCapturingUnknownPaths(t *testing.T) {
+	gateway := newTestGateway(t, testConfig("http://upstream.test"), nil)
+
+	rootRequest := httptest.NewRequest(http.MethodGet, "/", nil)
+	rootRecorder := httptest.NewRecorder()
+	gateway.Handler().ServeHTTP(rootRecorder, rootRequest)
+	if rootRecorder.Code != http.StatusFound {
+		t.Fatalf("root status = %d body=%s", rootRecorder.Code, rootRecorder.Body.String())
+	}
+	if location := rootRecorder.Header().Get("Location"); location != "/admin" {
+		t.Fatalf("root location = %q", location)
+	}
+
+	missingRequest := httptest.NewRequest(http.MethodGet, "/missing", nil)
+	missingRecorder := httptest.NewRecorder()
+	gateway.Handler().ServeHTTP(missingRecorder, missingRequest)
+	if missingRecorder.Code != http.StatusNotFound {
+		t.Fatalf("missing status = %d body=%s", missingRecorder.Code, missingRecorder.Body.String())
+	}
+}
+
 func TestAdminWebServesEmbeddedAssetsWithSecurityHeaders(t *testing.T) {
 	gateway := newTestGateway(t, testConfig("http://upstream.test"), nil)
 	for _, target := range []string{"/admin", "/admin/", "/admin/styles.css", "/admin/app.js"} {
