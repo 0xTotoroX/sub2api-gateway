@@ -3,9 +3,10 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="color-scheme" content="light">
-    <meta name="theme-color" content="#f4f6f7">
-    <title>Gateway 控制台</title>
+    <meta name="color-scheme" content="light dark">
+    <meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)">
+    <meta name="theme-color" content="#09090b" media="(prefers-color-scheme: dark)">
+    <title>Sub2API Model Router</title>
     <link rel="stylesheet" href="/admin/styles.css">
     <script src="/admin/app.js" defer></script>
   </head>
@@ -26,7 +27,11 @@
             </svg>
           </div>
           <div>
-            <h1>Gateway 控制台</h1>
+            <span class="brand-eyebrow">SUB2API MODEL ROUTER</span>
+            <div class="brand-title-row">
+              <h1>路由控制台</h1>
+              <span class="local-pill">LOCAL</span>
+            </div>
             <p id="headerMeta" class="header-meta">正在连接 Gateway</p>
           </div>
         </div>
