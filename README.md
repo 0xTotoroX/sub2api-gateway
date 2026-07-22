@@ -132,6 +132,10 @@ CC Switch uses the Gateway `ROUTER_TOKEN`; never put a Sub2API Group key there.
 
 ## 文档 / Documentation
 
+- [`AGENTS.md`](AGENTS.md)：项目边界、设计 skill 调用流程和 UI 验收门槛。
+  Project boundaries, design-skill workflow, and the UI acceptance gate.
+- [`docs/ui-design.md`](docs/ui-design.md)：Web 控制台的长期设计契约、动效规范和调用示例。
+  Durable Web-console design contract, motion rules, and skill recipes.
 - [`gateway/README.md`](gateway/README.md)：API、路由和 Web 控制台说明。
   API, routing, and Web console behavior.
 - [`deploy/README.md`](deploy/README.md)：Docker 运维、升级、迁移和回滚。
