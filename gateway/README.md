@@ -16,6 +16,8 @@ gateway/
 ├── main.go               # HTTP server lifecycle
 ├── request_filter.go     # Anthropic-specific request compatibility filter
 ├── request_store.go      # bounded in-memory request summaries
+├── state.go              # persistent Group and model publishing state
+├── state_test.go         # persistence, control, and restart regressions
 ├── web_embed.go          # embedded Admin static-file boundary
 ├── web/                  # dependency-free dashboard HTML, CSS, and JS
 ├── gateway_test.go       # proxy and cache regression tests
@@ -24,8 +26,9 @@ gateway/
 ```
 
 `gateway.go` owns the data path. `config.go` owns model-to-group policy and
-secret resolution. `admin.go` only builds redacted snapshots from those two
-owners, while `request_store.go` keeps at most 200 summaries in process memory.
+secret resolution. `state.go` owns the persisted publication projection.
+`admin.go` builds redacted snapshots and applies same-origin control changes,
+while `request_store.go` keeps at most 200 summaries in process memory.
 The boundary is deliberate: routing never reads local databases or live service
 files. The Web layer never receives request bodies or Sub2API group keys; the
 local-only client-config endpoint exposes only the Gateway router token after a
@@ -44,6 +47,7 @@ Environment overrides:
 ```text
 GATEWAY_LISTEN_ADDR
 GATEWAY_UPSTREAM_URL
+GATEWAY_STATE_PATH
 GATEWAY_ROUTER_TOKEN
 ROUTER_TOKEN                  # local compatibility alias
 GATEWAY_MODEL_CACHE_TTL_SECONDS
@@ -67,6 +71,19 @@ whitelists. Refreshing the catalog queries only those configured groups and does
 not add, remove, or rename groups after Sub2API changes. Update `router.json` and
 restart/rebuild the service when routing policy changes.
 
+Publishing control is deliberately separate from routing policy. `router.json`
+defines everything the Gateway knows; the state file defines which known Groups
+and models are exposed to clients. On the first start all configured routes are
+enabled. Once a state file exists, newly added Groups or models start disabled
+until explicitly published from the dashboard. Unknown IDs in the state file
+fail startup instead of silently changing routing behavior.
+
+Disabling a Group stops its `/v1/models` fetches, removes all of its models from
+the public catalog, and excludes it from health/degraded calculations. Disabling
+a model removes only that model. Direct requests to disabled routes return HTTP
+503 with `group_disabled` or `model_disabled`; the Admin page continues to show
+them so they can be restored.
+
 The current configuration has one shared Sub2API upstream. A CPA/CLIProxyAPI or
 other OpenAI-compatible service is not a drop-in group today because each group
 does not yet own an independent upstream URL, adapter, and group-header policy.
@@ -76,7 +93,10 @@ does not yet own an independent upstream URL, adapter, and group-header policy.
 The live service is started by `../deploy/docker-compose.yml`. It publishes only
 `127.0.0.1:4000`, joins the external network
 `sub2api_sub2api-network`, and overrides the container-side upstream to
-`http://sub2api:8080`.
+`http://sub2api:8080`. The Compose deployment mounts the `router-state` named
+volume at `/var/lib/sub2api-router` and writes
+`group-state.json` there with mode `0600`. Container restart and recreation
+therefore preserve the switches.
 
 Host secrets live in `../deploy/.env`. The file must remain mode `600` and holds
 the client-facing `ROUTER_TOKEN` plus one Sub2API key for each configured group.
@@ -104,6 +124,8 @@ Gateway runtime.
   Chat Completions.
 - `POST /admin/api/refresh`: same-origin dashboard refresh; no bearer token is
   requested from the user.
+- `POST /admin/api/groups/{id}/enabled`: same-origin Group publishing switch.
+- `POST /admin/api/models/enabled`: same-origin per-model publishing switch.
 - `POST /admin/api/client-config`: same-origin, no-store CC Switch settings,
   including the Gateway router token for local display/copy.
 - `POST /admin/refresh`: reload configuration and force the model cache to
@@ -156,6 +178,13 @@ Codex provider instead of replacing or activating an existing provider. The deep
 link carries the endpoint, router token, default model, and Responses format. It
 does not carry the full `modelCatalog`; fetch and save the Gateway model list in
 CC Switch after importing.
+
+The Group cards and model rows include publishing switches. A disabled Group is
+shown as intentionally hidden rather than failed, is not probed during refresh,
+and does not make health degraded. Model switches remain visible while the Group
+is off, so the intended model subset is ready when the Group is re-enabled. After
+any switch change, use **Fetch Models -> Save** in CC Switch to persist the new
+client catalog.
 
 Each Group label uses `#<id>` for the Sub2API Group ID sent upstream in
 `X-Gateway-Group-ID`. A failed directory refresh such as HTTP 401 is shown as an
@@ -213,28 +242,32 @@ curl --noproxy '*' -fsS http://127.0.0.1:4000/health | jq '{
 
 ## Live Snapshot
 
-Verified on 2026-07-21 at 17:56 CST:
+Verified on 2026-07-22 at 11:52 CST:
 
-- Sub2API's Compose image remains pinned to `weishaw/sub2api:0.1.161`, while the
-  running container binary reports `0.1.162`
-  (`27f094e0960ebd8e52de7ff7e763c6fec2ff4057`). `docker diff` shows
-  `/app/sub2api` changed and `/app/sub2api.backup` added, so this is an online
-  update in the container writable layer rather than a Compose upgrade.
-- The Gateway runs as `cc-stitch-router:0.3.0`
-  (`sha256:51d5a01d954f9c093f686929dc579a4bad8576714d4709cc4df0b454a04480b0`),
-  is bound only to `127.0.0.1:4000`, is attached to
-  `sub2api_sub2api-network`, is container-healthy, and has restart count 0.
-- `router.json` currently defines five static routes: GPT `#12`, Claude `#13`,
-  Grok `#14`, DeepSeek `#15`, and Gemini `#16`. A refresh does not discover
-  these groups; it only refreshes the groups already present in that file.
-- Claude `#13` is intentionally disabled in Sub2API and its directory request
-  returns `upstream_http_401`. Gateway service state is therefore
-  `status=degraded`, while `ready=true` and the Docker container remains healthy
-  because the other groups are routable.
-- The authenticated directory contains 24 models: 12 GPT, 0 Claude, 1 Grok,
-  2 DeepSeek, and 9 Gemini. This count is an observed snapshot, not a configured
-  invariant; the exposed directory is the intersection of each exact whitelist
-  and its latest successful Sub2API `/v1/models` response.
+- Sub2API Compose and the running binary are both on
+  `weishaw/sub2api:0.1.162`
+  (`27f094e0960ebd8e52de7ff7e763c6fec2ff4057`); the container is healthy.
+- The Gateway runs as `cc-stitch-router:0.4.0`, is bound only to
+  `127.0.0.1:4000`, is attached to `sub2api_sub2api-network`, and is
+  container-healthy. Its publication state lives in the
+  `cc-stitch-router_router-state` named volume.
+- `router.json` defines five static routes: GPT `#12`, Claude `#13`, Grok `#14`,
+  DeepSeek `#15`, and Gemini `#16`. Refresh updates only those configured
+  routes; it does not discover Sub2API Groups.
+- Claude `#13` is intentionally disabled at the Gateway publication layer. It is
+  omitted from catalog refresh, the public model list, and health/degraded
+  calculations.
+- Gemini `#16` publishes only `gemini-3.5-flash`; the other configured Gemini
+  models remain visible in Admin but are hidden from clients.
+- DeepSeek `#15` remains enabled, but Sub2API currently returns HTTP 200 with an
+  empty model directory. Its only account (`5440`) is active but
+  `schedulable=false`, and Group 15 has no `channel_groups` association. This is
+  an upstream-capacity state rather than a Gateway authentication failure.
+- The authenticated directory currently contains 15 models: 13 GPT, 0 Claude,
+  1 Grok, 0 DeepSeek, and 1 Gemini. The Gateway is therefore
+  `status=degraded`, `ready=true`.
+- Both `docker compose restart` and `up -d --force-recreate` preserve the Claude
+  and Gemini switches. The state file is atomically written with mode `0600`.
 
 The TTFT values below are a historical `0.2.1` baseline captured before Claude
 was disabled and before Gemini was added. A four-model streaming smoke recorded

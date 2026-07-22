@@ -53,6 +53,11 @@ type Gateway struct {
 	configMu sync.RWMutex
 	config   Config
 
+	controlMu        sync.RWMutex
+	control          routeControlState
+	controlPath      string
+	controlPersisted bool
+
 	cacheMu sync.Mutex
 	cache   modelCache
 
@@ -112,6 +117,8 @@ type refreshResponse struct {
 type refreshGroupState struct {
 	ID               int    `json:"id"`
 	Name             string `json:"name"`
+	Enabled          bool   `json:"enabled"`
+	Active           bool   `json:"active"`
 	Count            int    `json:"model_count"`
 	Healthy          bool   `json:"healthy"`
 	DirectoryFetchOK bool   `json:"directory_fetch_ok"`
@@ -123,11 +130,18 @@ func NewGateway(cfg Config, options ...Option) (*Gateway, error) {
 	if err := validateConfig(cfg); err != nil {
 		return nil, err
 	}
+	control, persisted, err := loadRouteControlState(cfg.StatePath, cfg)
+	if err != nil {
+		return nil, err
+	}
 	g := &Gateway{
-		config:   cloneConfig(cfg),
-		client:   clientWithoutRedirects(nil),
-		logger:   slog.Default(),
-		requests: newRequestStore(defaultRequestHistoryLimit),
+		config:           cloneConfig(cfg),
+		control:          control,
+		controlPath:      strings.TrimSpace(cfg.StatePath),
+		controlPersisted: persisted,
+		client:           clientWithoutRedirects(nil),
+		logger:           slog.Default(),
+		requests:         newRequestStore(defaultRequestHistoryLimit),
 	}
 	for _, option := range options {
 		option(g)
@@ -171,6 +185,8 @@ func (g *Gateway) routes() http.Handler {
 	mux.Handle("POST /admin/api/resolve", adminSecurityHeaders(http.HandlerFunc(g.handleAdminResolve)))
 	mux.Handle("POST /admin/api/refresh", adminSecurityHeaders(http.HandlerFunc(g.handleAdminRefresh)))
 	mux.Handle("POST /admin/api/client-config", adminSecurityHeaders(http.HandlerFunc(g.handleAdminClientConfig)))
+	mux.Handle("POST /admin/api/groups/{id}/enabled", adminSecurityHeaders(http.HandlerFunc(g.handleAdminGroupEnabled)))
+	mux.Handle("POST /admin/api/models/enabled", adminSecurityHeaders(http.HandlerFunc(g.handleAdminModelEnabled)))
 	adminWeb := adminSecurityHeaders(adminWebHandler())
 	mux.Handle("GET /admin", adminWeb)
 	mux.Handle("GET /admin/", adminWeb)
@@ -179,50 +195,77 @@ func (g *Gateway) routes() http.Handler {
 
 func (g *Gateway) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	cfg := g.snapshotConfig()
+	control := g.snapshotRouteControlState()
 	g.cacheMu.Lock()
 	cache := cloneModelCache(g.cache)
 	g.cacheMu.Unlock()
 
 	type groupHealth struct {
-		ID            int       `json:"id"`
-		Name          string    `json:"name"`
-		Platform      string    `json:"platform"`
-		KeyEnv        string    `json:"key_env"`
-		KeyConfigured bool      `json:"key_configured"`
-		WhitelistSize int       `json:"whitelist_size"`
-		CachedModels  int       `json:"cached_models"`
-		Available     bool      `json:"available"`
-		LastSuccessAt time.Time `json:"last_success_at,omitempty"`
-		LastError     string    `json:"last_error,omitempty"`
+		ID               int       `json:"id"`
+		Name             string    `json:"name"`
+		Platform         string    `json:"platform"`
+		KeyEnv           string    `json:"key_env"`
+		KeyConfigured    bool      `json:"key_configured"`
+		Enabled          bool      `json:"enabled"`
+		Active           bool      `json:"active"`
+		WhitelistSize    int       `json:"whitelist_size"`
+		EnabledModels    int       `json:"enabled_models"`
+		DisabledModels   int       `json:"disabled_models"`
+		DiscoveredModels int       `json:"discovered_models"`
+		CachedModels     int       `json:"cached_models"`
+		Available        bool      `json:"available"`
+		LastSuccessAt    time.Time `json:"last_success_at,omitempty"`
+		LastError        string    `json:"last_error,omitempty"`
 	}
 	groups := make([]groupHealth, 0, len(cfg.Groups))
 	configuredGroups := 0
 	availableGroups := 0
+	enabledGroups := 0
+	activeGroups := 0
 	for _, group := range cfg.Groups {
+		groupControl := controlGroup(control, group.ID)
+		enabled := groupControl.Enabled
+		active := groupIsActive(group, groupControl)
 		state := cache.GroupStates[group.ID]
-		if group.Key != "" {
+		cached := cache.GroupModels[group.ID]
+		if enabled {
+			enabledGroups++
+		}
+		if active {
+			activeGroups++
+		}
+		if active && group.Key != "" {
 			configuredGroups++
 		}
-		if state.Available {
+		if active && state.Available && publishedModelCount(group, groupControl, cached) > 0 {
 			availableGroups++
 		}
+		enabledModels := enabledModelCount(group, groupControl)
 		groups = append(groups, groupHealth{
-			ID:            group.ID,
-			Name:          group.Name,
-			Platform:      group.Platform,
-			KeyEnv:        group.KeyEnv,
-			KeyConfigured: group.Key != "",
-			WhitelistSize: len(group.Models),
-			CachedModels:  state.Count,
-			Available:     state.Available,
-			LastSuccessAt: state.LastSuccessAt,
-			LastError:     state.Error,
+			ID:               group.ID,
+			Name:             group.Name,
+			Platform:         group.Platform,
+			KeyEnv:           group.KeyEnv,
+			KeyConfigured:    group.Key != "",
+			Enabled:          enabled,
+			Active:           active,
+			WhitelistSize:    len(group.Models),
+			EnabledModels:    enabledModels,
+			DisabledModels:   len(group.Models) - enabledModels,
+			DiscoveredModels: len(cached.Models),
+			CachedModels:     publishedModelCount(group, groupControl, cached),
+			Available:        active && state.Available,
+			LastSuccessAt:    state.LastSuccessAt,
+			LastError:        state.Error,
 		})
 	}
 
-	ready := availableGroups > 0 && len(cache.Models) > 0
+	ready := activeGroups > 0 && availableGroups > 0 && len(cache.Models) > 0
 	status := "ok"
-	if !ready || configuredGroups != len(cfg.Groups) || availableGroups != len(cfg.Groups) || hasPartialModelFailure(cache.GroupStates) {
+	switch {
+	case activeGroups == 0:
+		status = "idle"
+	case !ready || configuredGroups != activeGroups || availableGroups != activeGroups || hasPartialModelFailure(cache.GroupStates):
 		status = "degraded"
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -230,6 +273,10 @@ func (g *Gateway) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		"ready":                 ready,
 		"upstream_url":          sanitizedURL(cfg.UpstreamURL),
 		"configured_groups":     configuredGroups,
+		"total_groups":          len(cfg.Groups),
+		"enabled_groups":        enabledGroups,
+		"disabled_groups":       len(cfg.Groups) - enabledGroups,
+		"active_groups":         activeGroups,
 		"available_groups":      availableGroups,
 		"admin_refresh_enabled": cfg.RouterToken != "",
 		"model_cache": map[string]any{
@@ -256,7 +303,7 @@ func (g *Gateway) handleModels(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg := g.snapshotConfig()
 	w.Header().Set("Cache-Control", "private, max-age="+strconv.Itoa(cfg.ModelCacheTTLSeconds))
-	writeJSON(w, http.StatusOK, modelListResponse{Object: "list", Data: models})
+	writeJSON(w, http.StatusOK, modelListResponse{Object: "list", Data: append([]Model{}, models...)})
 }
 
 func (g *Gateway) handleProxy(w http.ResponseWriter, r *http.Request) {
@@ -286,6 +333,17 @@ func (g *Gateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 	if !known {
 		g.recordRequest(r, GroupConfig{}, model, http.StatusNotFound, false, noResponseMetrics, time.Since(requestStartedAt), "model_not_configured")
 		writeError(w, http.StatusNotFound, "invalid_request_error", "model is not in the gateway whitelist", "model")
+		return
+	}
+	control, controlKnown := g.routeControlForGroup(group.ID)
+	if !controlKnown || !control.Enabled {
+		g.recordRequest(r, group, model, http.StatusServiceUnavailable, false, noResponseMetrics, time.Since(requestStartedAt), "group_disabled")
+		writeError(w, http.StatusServiceUnavailable, "group_disabled", "model group is disabled by the gateway", "model")
+		return
+	}
+	if !control.Models[model] {
+		g.recordRequest(r, group, model, http.StatusServiceUnavailable, false, noResponseMetrics, time.Since(requestStartedAt), "model_disabled")
+		writeError(w, http.StatusServiceUnavailable, "model_disabled", "model is disabled by the gateway", "model")
 		return
 	}
 	if group.Key == "" {
@@ -411,6 +469,11 @@ func (g *Gateway) refreshAndWrite(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "server_error", "reloaded configuration is invalid", "")
 			return
 		}
+		if err := g.reconcileRouteControlForConfig(next); err != nil {
+			g.logger.Error("route_control_reconcile_failed", "error", err)
+			writeError(w, http.StatusInternalServerError, "server_error", "failed to reconcile route controls", "")
+			return
+		}
 		g.configMu.Lock()
 		g.config = cloneConfig(next)
 		g.configMu.Unlock()
@@ -424,22 +487,29 @@ func (g *Gateway) refreshAndWrite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	current := g.snapshotConfig()
+	control := g.snapshotRouteControlState()
 	groups := make([]refreshGroupState, 0, len(current.Groups))
 	for _, group := range current.Groups {
+		groupControl := controlGroup(control, group.ID)
+		active := groupIsActive(group, groupControl)
 		state := cache.GroupStates[group.ID]
-		directoryFetchOK := !state.LastAttemptAt.IsZero() && state.Error == ""
+		directoryFetchOK := active && !state.LastAttemptAt.IsZero() && state.Error == ""
 		groups = append(groups, refreshGroupState{
 			ID:               group.ID,
 			Name:             group.Name,
+			Enabled:          groupControl.Enabled,
+			Active:           active,
 			Count:            state.Count,
-			Healthy:          directoryFetchOK && state.Available,
+			Healthy:          !active || directoryFetchOK && state.Available,
 			DirectoryFetchOK: directoryFetchOK,
 			Available:        state.Available,
 			Error:            state.Error,
 		})
 	}
 	status := "ok"
-	if hasPartialModelFailure(cache.GroupStates) {
+	if activeGroupCount(current, control) == 0 {
+		status = "idle"
+	} else if hasPartialModelFailure(cache.GroupStates) {
 		status = "partial"
 	}
 	writeJSON(w, http.StatusOK, refreshResponse{
@@ -462,8 +532,15 @@ func (g *Gateway) authorizeClient(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func (g *Gateway) groupModelAvailable(groupID int, model string) bool {
+	control, ok := g.routeControlForGroup(groupID)
+	if !ok || !modelIsEnabled(control, model) {
+		return false
+	}
 	g.cacheMu.Lock()
 	defer g.cacheMu.Unlock()
+	if !g.cache.GroupStates[groupID].Available {
+		return false
+	}
 	for _, candidate := range g.cache.GroupModels[groupID].Models {
 		if candidate.ID == model {
 			return true
@@ -490,10 +567,11 @@ func (g *Gateway) models(ctx context.Context, force bool) ([]Model, modelCache, 
 	}
 
 	cfg := g.snapshotConfig()
+	control := g.snapshotRouteControlState()
 	g.cacheMu.Lock()
 	previous := cloneModelCache(g.cache)
 	g.cacheMu.Unlock()
-	models, states, groups := g.fetchModels(ctx, cfg, previous, now)
+	models, states, groups := g.fetchModels(ctx, cfg, control, previous, now)
 	next := modelCache{
 		Models:      append([]Model(nil), models...),
 		ExpiresAt:   now.Add(time.Duration(cfg.ModelCacheTTLSeconds) * time.Second),
@@ -505,7 +583,7 @@ func (g *Gateway) models(ctx context.Context, force bool) ([]Model, modelCache, 
 	g.cache = next
 	cache := cloneModelCache(g.cache)
 	g.cacheMu.Unlock()
-	if len(models) == 0 && allGroupsUnavailable(states) {
+	if activeGroupCount(cfg, control) > 0 && len(models) == 0 && allGroupsUnavailable(states) {
 		return nil, cache, errors.New("no usable model groups")
 	}
 	return append([]Model(nil), models...), cache, nil
@@ -514,6 +592,7 @@ func (g *Gateway) models(ctx context.Context, force bool) ([]Model, modelCache, 
 func (g *Gateway) fetchModels(
 	ctx context.Context,
 	cfg Config,
+	control routeControlState,
 	previous modelCache,
 	now time.Time,
 ) ([]Model, map[int]modelGroupState, map[int]cachedGroupModels) {
@@ -529,6 +608,10 @@ func (g *Gateway) fetchModels(
 	results := make(chan result, len(cfg.Groups))
 	var requests sync.WaitGroup
 	for _, group := range cfg.Groups {
+		groupControl := controlGroup(control, group.ID)
+		if !groupIsActive(group, groupControl) {
+			continue
+		}
 		states[group.ID] = modelGroupState{LastAttemptAt: now}
 		requests.Add(1)
 		go func(group GroupConfig) {
@@ -573,7 +656,14 @@ func (g *Gateway) fetchModels(
 
 	modelByID := make(map[string]Model)
 	for _, group := range cfg.Groups {
+		groupControl := controlGroup(control, group.ID)
+		if !groupIsActive(group, groupControl) {
+			continue
+		}
 		for _, model := range groups[group.ID].Models {
+			if !groupControl.Models[model.ID] {
+				continue
+			}
 			modelByID[model.ID] = model
 		}
 	}

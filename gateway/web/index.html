@@ -140,7 +140,7 @@
         </div>
         <div class="group-config-note" role="note">
           <strong>配置来源：</strong>
-          当前通路来自 <code>router.json</code>。刷新目录只更新已配置 Group 的模型目录，不会自动发现、增删 Sub2API Group；<code>#数字</code> 是 Sub2API Group ID。当前版本只连接一个 Sub2API 上游，CPA 等其他兼容服务需要后续扩展为多上游配置。
+          开关控制 Gateway 向下游发布的目录。关闭 Group 后不再请求其上游目录，也不参与健康判定；关闭具体模型后，模型仍保留在管理页，但不会出现在 <code>/v1/models</code>。修改后需在 CC Switch 再次执行 <strong>Fetch Models → 保存</strong>，才能清理旧目录。静态 Group 与白名单仍来自 <code>router.json</code>，刷新不会自动发现 Sub2API 新 Group；<code>#数字</code> 是 Sub2API Group ID。当前版本只连接一个 Sub2API 上游。
         </div>
         <div id="groupGrid" class="group-grid">
           <div class="group-card skeleton-card" aria-hidden="true"></div>
@@ -175,6 +175,7 @@
                 <option value="all">全部状态</option>
                 <option value="routable">实测可用</option>
                 <option value="attention">待实测 / 待检查</option>
+                <option value="hidden">已隐藏</option>
                 <option value="blocked">不可路由</option>
               </select>
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
@@ -189,13 +190,14 @@
                 <th scope="col">模型</th>
                 <th scope="col">目标 Group</th>
                 <th scope="col">平台</th>
+                <th scope="col">发布</th>
                 <th scope="col">目录</th>
                 <th scope="col">可用性</th>
                 <th scope="col">最近请求</th>
               </tr>
             </thead>
             <tbody id="routesBody">
-              <tr class="loading-row"><td colspan="6"><span class="spinner" aria-hidden="true"></span>正在加载模型路由</td></tr>
+              <tr class="loading-row"><td colspan="7"><span class="spinner" aria-hidden="true"></span>正在加载模型路由</td></tr>
             </tbody>
           </table>
         </div>

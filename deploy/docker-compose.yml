@@ -2,7 +2,7 @@ name: cc-stitch-router
 
 services:
   router:
-    image: ${ROUTER_IMAGE:-cc-stitch-router:0.3.0}
+    image: ${ROUTER_IMAGE:-cc-stitch-router:0.4.0}
     build:
       context: ../gateway
       dockerfile: Dockerfile
@@ -14,6 +14,7 @@ services:
       GATEWAY_CONFIG: "/app/router.json"
       GATEWAY_LISTEN_ADDR: ":4000"
       GATEWAY_UPSTREAM_URL: "http://sub2api:8080"
+      GATEWAY_STATE_PATH: "/var/lib/sub2api-router/group-state.json"
       # Keep the client-facing secret named ROUTER_TOKEN in the host .env;
       # the container receives the implementation-specific variable.
       GATEWAY_ROUTER_TOKEN: "${ROUTER_TOKEN:?Set ROUTER_TOKEN in deploy/.env}"
@@ -22,8 +23,13 @@ services:
       SUB2API_KEY_GROK: "${SUB2API_KEY_GROK:?Set SUB2API_KEY_GROK in deploy/.env}"
       SUB2API_KEY_DEEPSEEK: "${SUB2API_KEY_DEEPSEEK:?Set SUB2API_KEY_DEEPSEEK in deploy/.env}"
       SUB2API_KEY_GEMINI: "${SUB2API_KEY_GEMINI:?Set SUB2API_KEY_GEMINI in deploy/.env}"
+    volumes:
+      - router-state:/var/lib/sub2api-router
     networks:
       - sub2api
+
+volumes:
+  router-state:
 
 networks:
   sub2api:

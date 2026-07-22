@@ -28,6 +28,10 @@ type adminGatewayOverview struct {
 	UpstreamURL      string `json:"upstream_url"`
 	ConfiguredGroups int    `json:"configured_groups"`
 	TotalGroups      int    `json:"total_groups"`
+	EnabledGroups    int    `json:"enabled_groups"`
+	DisabledGroups   int    `json:"disabled_groups"`
+	ActiveGroups     int    `json:"active_groups"`
+	AvailableGroups  int    `json:"available_groups"`
 	MonitorURL       string `json:"monitor_url"`
 }
 
@@ -45,7 +49,12 @@ type adminGroupOverview struct {
 	DisplayName        string         `json:"display_name"`
 	Platform           string         `json:"platform"`
 	KeyConfigured      bool           `json:"key_configured"`
+	Enabled            bool           `json:"enabled"`
+	Active             bool           `json:"active"`
 	WhitelistCount     int            `json:"whitelist_count"`
+	EnabledModelCount  int            `json:"enabled_model_count"`
+	DisabledModelCount int            `json:"disabled_model_count"`
+	PublishedCount     int            `json:"published_count"`
 	DiscoveredCount    int            `json:"discovered_count"`
 	CatalogState       string         `json:"catalog_state"`
 	DirectoryFetchOK   bool           `json:"directory_fetch_ok"`
@@ -63,6 +72,9 @@ type adminRouteOverview struct {
 	GroupName    string         `json:"group_name"`
 	Platform     string         `json:"platform"`
 	Configured   bool           `json:"configured"`
+	GroupEnabled bool           `json:"group_enabled"`
+	ModelEnabled bool           `json:"model_enabled"`
+	Published    bool           `json:"published"`
 	Discovered   bool           `json:"discovered"`
 	CatalogState string         `json:"catalog_state"`
 	LastRequest  *requestRecord `json:"last_request,omitempty"`
@@ -80,6 +92,8 @@ type adminResolveResponse struct {
 	UpstreamPath        string            `json:"upstream_path"`
 	Group               *adminRouteTarget `json:"group,omitempty"`
 	KeyConfigured       bool              `json:"key_configured"`
+	GroupEnabled        bool              `json:"group_enabled"`
+	ModelEnabled        bool              `json:"model_enabled"`
 	Discovered          bool              `json:"discovered"`
 	CatalogState        string            `json:"catalog_state"`
 	Routable            bool              `json:"routable"`
@@ -103,12 +117,32 @@ type adminClientConfigResponse struct {
 	SupportsWebSockets bool   `json:"supports_websockets"`
 }
 
+type adminEnabledRequest struct {
+	Enabled *bool `json:"enabled"`
+}
+
+type adminModelEnabledRequest struct {
+	GroupID int    `json:"group_id"`
+	Model   string `json:"model"`
+	Enabled *bool  `json:"enabled"`
+}
+
+type adminControlUpdateResponse struct {
+	Status       string `json:"status"`
+	GroupID      int    `json:"group_id"`
+	Model        string `json:"model,omitempty"`
+	Enabled      bool   `json:"enabled"`
+	ModelCount   int    `json:"model_count"`
+	RefreshError string `json:"refresh_error,omitempty"`
+}
+
 func (g *Gateway) handleAdminOverview(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, g.adminOverview(time.Now()))
 }
 
 func (g *Gateway) adminOverview(now time.Time) adminOverviewResponse {
 	cfg := g.snapshotConfig()
+	control := g.snapshotRouteControlState()
 	g.cacheMu.Lock()
 	cache := cloneModelCache(g.cache)
 	g.cacheMu.Unlock()
@@ -117,25 +151,44 @@ func (g *Gateway) adminOverview(now time.Time) adminOverviewResponse {
 	latestGroups := g.requests.latestByGroup()
 	configuredGroups := 0
 	availableGroups := 0
+	enabledGroups := 0
+	activeGroups := 0
 	groups := make([]adminGroupOverview, 0, len(cfg.Groups))
 	routes := make([]adminRouteOverview, 0)
 	for _, group := range cfg.Groups {
-		if group.Key != "" {
+		groupControl := controlGroup(control, group.ID)
+		enabled := groupControl.Enabled
+		active := groupIsActive(group, groupControl)
+		if enabled {
+			enabledGroups++
+		}
+		if active {
+			activeGroups++
+		}
+		if active && group.Key != "" {
 			configuredGroups++
 		}
 		state := cache.GroupStates[group.ID]
-		if state.Available {
+		cached := cache.GroupModels[group.ID]
+		publishedCount := publishedModelCount(group, groupControl, cached)
+		if active && state.Available && publishedCount > 0 {
 			availableGroups++
 		}
-		catalogState := adminGroupCatalogState(now, cache, group, state)
-		discovered := discoveredModelSet(cache.GroupModels[group.ID])
+		catalogState := adminGroupCatalogState(now, cache, group, state, groupControl)
+		discovered := discoveredModelSet(cached)
+		enabledModels := enabledModelCount(group, groupControl)
 		groupOverview := adminGroupOverview{
 			ID:                 group.ID,
 			Name:               group.Name,
 			DisplayName:        group.DisplayName,
 			Platform:           group.Platform,
 			KeyConfigured:      group.Key != "",
+			Enabled:            enabled,
+			Active:             active,
 			WhitelistCount:     len(group.Models),
+			EnabledModelCount:  enabledModels,
+			DisabledModelCount: len(group.Models) - enabledModels,
+			PublishedCount:     publishedCount,
 			DiscoveredCount:    len(discovered),
 			CatalogState:       catalogState,
 			DirectoryFetchOK:   !state.LastAttemptAt.IsZero() && state.Error == "",
@@ -152,15 +205,19 @@ func (g *Gateway) adminOverview(now time.Time) adminOverviewResponse {
 		groups = append(groups, groupOverview)
 
 		for _, model := range group.Models {
+			modelEnabled := groupControl.Models[model]
 			route := adminRouteOverview{
 				Model:        model,
 				GroupID:      group.ID,
 				GroupName:    group.DisplayName,
 				Platform:     group.Platform,
 				Configured:   true,
+				GroupEnabled: enabled,
+				ModelEnabled: modelEnabled,
 				CatalogState: catalogState,
 			}
 			_, route.Discovered = discovered[model]
+			route.Published = active && modelEnabled && route.Discovered && state.Available
 			if record, ok := latestModels[model]; ok {
 				recordCopy := record
 				route.LastRequest = &recordCopy
@@ -169,21 +226,28 @@ func (g *Gateway) adminOverview(now time.Time) adminOverviewResponse {
 		}
 	}
 
-	catalogState := adminCatalogState(now, cache)
+	catalogState := adminCatalogState(now, cache, activeGroups)
 	status := "ok"
-	if configuredGroups == 0 || len(cache.Models) == 0 {
+	ready := activeGroups > 0 && availableGroups > 0 && len(cache.Models) > 0
+	if activeGroups == 0 {
+		status = "idle"
+	} else if !ready {
 		status = "failed"
-	} else if configuredGroups != len(cfg.Groups) || availableGroups != len(cfg.Groups) || catalogState != "fresh" {
+	} else if configuredGroups != activeGroups || availableGroups != activeGroups || catalogState != "fresh" {
 		status = "degraded"
 	}
 	return adminOverviewResponse{
 		GeneratedAt: now.UTC(),
 		Gateway: adminGatewayOverview{
 			Status:           status,
-			Ready:            configuredGroups > 0 && len(cache.Models) > 0,
+			Ready:            ready,
 			UpstreamURL:      sanitizedURL(cfg.UpstreamURL),
 			ConfiguredGroups: configuredGroups,
 			TotalGroups:      len(cfg.Groups),
+			EnabledGroups:    enabledGroups,
+			DisabledGroups:   len(cfg.Groups) - enabledGroups,
+			ActiveGroups:     activeGroups,
+			AvailableGroups:  availableGroups,
 			MonitorURL:       "http://127.0.0.1:8080/admin/channels/monitor",
 		},
 		Catalog: adminCatalogOverview{
@@ -258,6 +322,7 @@ func (g *Gateway) handleAdminResolve(w http.ResponseWriter, r *http.Request) {
 	cache := cloneModelCache(g.cache)
 	g.cacheMu.Unlock()
 	state := cache.GroupStates[group.ID]
+	control, controlKnown := g.routeControlForGroup(group.ID)
 	response.Group = &adminRouteTarget{
 		ID:          group.ID,
 		Name:        group.Name,
@@ -265,13 +330,19 @@ func (g *Gateway) handleAdminResolve(w http.ResponseWriter, r *http.Request) {
 		Platform:    group.Platform,
 	}
 	response.KeyConfigured = group.Key != ""
-	response.CatalogState = adminGroupCatalogState(time.Now(), cache, group, state)
+	response.GroupEnabled = controlKnown && control.Enabled
+	response.ModelEnabled = controlKnown && control.Models[request.Model]
+	response.CatalogState = adminGroupCatalogState(time.Now(), cache, group, state, control)
 	_, response.Discovered = discoveredModelSet(cache.GroupModels[group.ID])[request.Model]
-	response.Routable = response.KeyConfigured && response.Discovered && state.Available
+	response.Routable = response.GroupEnabled && response.ModelEnabled && response.KeyConfigured && response.Discovered && state.Available
 	if endpoint == "responses" && strings.EqualFold(group.Platform, "anthropic") {
 		response.CompatibilityFilter = "anthropic_hosted_search"
 	}
 	switch {
+	case !response.GroupEnabled:
+		response.Reason = "group_disabled"
+	case !response.ModelEnabled:
+		response.Reason = "model_disabled"
 	case !response.KeyConfigured:
 		response.Reason = "group_key_missing"
 	case !response.Discovered:
@@ -294,14 +365,80 @@ func (g *Gateway) handleAdminClientConfig(w http.ResponseWriter, r *http.Request
 		return
 	}
 	cfg := g.snapshotConfig()
+	control := g.snapshotRouteControlState()
 	writeJSON(w, http.StatusOK, adminClientConfigResponse{
 		ProviderName:       "Sub2API Router",
 		BaseURL:            adminBaseURL(r),
 		APIKey:             cfg.RouterToken,
-		DefaultModel:       adminDefaultModel(cfg),
+		DefaultModel:       adminDefaultModel(cfg, control),
 		WireAPI:            "responses",
 		SupportsWebSockets: false,
 	})
+}
+
+func (g *Gateway) handleAdminGroupEnabled(w http.ResponseWriter, r *http.Request) {
+	if !authorizeAdminPost(w, r) {
+		return
+	}
+	groupID, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil || groupID <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "group id must be a positive integer", "group_id")
+		return
+	}
+	body, err := readBody(r.Body, 64<<10)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "failed to read request body", "")
+		return
+	}
+	var request adminEnabledRequest
+	if err := decodeSingleJSON(body, &request); err != nil || request.Enabled == nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "enabled must be a boolean", "enabled")
+		return
+	}
+	cfg := g.snapshotConfig()
+	if err := g.setGroupEnabled(cfg, groupID, *request.Enabled); err != nil {
+		writeError(w, http.StatusNotFound, "invalid_request_error", err.Error(), "group_id")
+		return
+	}
+	g.writeAdminControlUpdate(w, r, groupID, "", *request.Enabled)
+}
+
+func (g *Gateway) handleAdminModelEnabled(w http.ResponseWriter, r *http.Request) {
+	if !authorizeAdminPost(w, r) {
+		return
+	}
+	body, err := readBody(r.Body, 64<<10)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "failed to read request body", "")
+		return
+	}
+	var request adminModelEnabledRequest
+	if err := decodeSingleJSON(body, &request); err != nil || request.GroupID <= 0 || strings.TrimSpace(request.Model) == "" || request.Enabled == nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "group_id, model, and boolean enabled are required", "")
+		return
+	}
+	cfg := g.snapshotConfig()
+	if err := g.setModelEnabled(cfg, request.GroupID, request.Model, *request.Enabled); err != nil {
+		writeError(w, http.StatusNotFound, "invalid_request_error", err.Error(), "model")
+		return
+	}
+	g.writeAdminControlUpdate(w, r, request.GroupID, request.Model, *request.Enabled)
+}
+
+func (g *Gateway) writeAdminControlUpdate(w http.ResponseWriter, r *http.Request, groupID int, model string, enabled bool) {
+	models, _, err := g.models(r.Context(), true)
+	response := adminControlUpdateResponse{
+		Status:     "applied",
+		GroupID:    groupID,
+		Model:      model,
+		Enabled:    enabled,
+		ModelCount: len(models),
+	}
+	if err != nil {
+		response.Status = "applied_refresh_failed"
+		response.RefreshError = err.Error()
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func authorizeAdminPost(w http.ResponseWriter, r *http.Request) bool {
@@ -329,18 +466,22 @@ func adminBaseURL(r *http.Request) string {
 	return scheme + "://" + r.Host + "/v1"
 }
 
-func adminDefaultModel(cfg Config) string {
+func adminDefaultModel(cfg Config, control routeControlState) string {
 	const preferred = "gpt-5.6-terra"
 	for _, group := range cfg.Groups {
+		groupControl := controlGroup(control, group.ID)
 		for _, model := range group.Models {
-			if model == preferred {
+			if model == preferred && modelIsEnabled(groupControl, model) {
 				return preferred
 			}
 		}
 	}
 	for _, group := range cfg.Groups {
-		if len(group.Models) > 0 {
-			return group.Models[0]
+		groupControl := controlGroup(control, group.ID)
+		for _, model := range group.Models {
+			if modelIsEnabled(groupControl, model) {
+				return model
+			}
 		}
 	}
 	return ""
@@ -357,8 +498,10 @@ func adminSecurityHeaders(next http.Handler) http.Handler {
 	})
 }
 
-func adminCatalogState(now time.Time, cache modelCache) string {
+func adminCatalogState(now time.Time, cache modelCache, activeGroups int) string {
 	switch {
+	case activeGroups == 0:
+		return "idle"
 	case cache.RefreshedAt.IsZero():
 		return "unknown"
 	case len(cache.Models) == 0:
@@ -372,8 +515,12 @@ func adminCatalogState(now time.Time, cache modelCache) string {
 	}
 }
 
-func adminGroupCatalogState(now time.Time, cache modelCache, group GroupConfig, state modelGroupState) string {
+func adminGroupCatalogState(now time.Time, cache modelCache, group GroupConfig, state modelGroupState, control groupControlState) string {
 	switch {
+	case !control.Enabled:
+		return "disabled"
+	case !groupIsActive(group, control):
+		return "inactive"
 	case group.Key == "":
 		return "unconfigured"
 	case state.LastAttemptAt.IsZero() && state.LastSuccessAt.IsZero():
