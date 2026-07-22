@@ -9,6 +9,8 @@ const API = Object.freeze({
   resolve: "/admin/api/resolve",
   refresh: "/admin/api/refresh",
   clientConfig: "/admin/api/client-config",
+  groupEnabled: (id) => `/admin/api/groups/${encodeURIComponent(id)}/enabled`,
+  modelEnabled: "/admin/api/models/enabled",
 });
 
 const elements = {};
@@ -20,6 +22,7 @@ const state = {
   resolving: false,
   lastSuccessfulPoll: null,
   clientConfig: null,
+  pendingControls: new Set(),
 };
 
 const dateTimeFormatter = new Intl.DateTimeFormat("zh-CN", {
@@ -329,15 +332,16 @@ function renderSummary(overview) {
   const successCount = finiteNumber(traffic.success_count);
   const errorCount = finiteNumber(traffic.error_count);
   const successRate = sampleSize > 0 ? Math.round((successCount / sampleSize) * 100) : null;
-  const configuredGroups = finiteNumber(gateway.configured_groups);
-  const totalGroups = finiteNumber(gateway.total_groups);
-  const groupsTone = totalGroups > 0 && configuredGroups === totalGroups ? "success" : "warning";
+  const activeGroups = finiteNumber(gateway.active_groups);
+  const availableGroups = finiteNumber(gateway.available_groups);
+  const disabledGroups = finiteNumber(gateway.disabled_groups);
+  const groupsTone = activeGroups === 0 ? "neutral" : availableGroups === activeGroups ? "success" : "warning";
   const trafficTone = sampleSize === 0 ? "neutral" : errorCount > 0 ? "warning" : "success";
 
   elements.summaryStrip.replaceChildren(
     summaryItem("Gateway", gatewayState.label, gatewayState.tone, gateway.upstream_url || "上游地址未报告"),
     summaryItem("模型目录", `${finiteNumber(catalog.model_count)} 个模型`, catalogState.tone, `${catalogState.label} · 刷新 ${formatDateTime(catalog.refreshed_at)}`),
-    summaryItem("Group", `${configuredGroups} / ${totalGroups}`, groupsTone, "已配置密钥 / 总数"),
+    summaryItem("Group", `${availableGroups} / ${activeGroups}`, groupsTone, `可用 / 当前发布 · ${disabledGroups} 个已关闭`),
     summaryItem("请求样本", successRate === null ? "暂无请求" : `${successRate}% 成功`, trafficTone, `${sampleSize} 条 · ${errorCount} 条错误`),
   );
 }
@@ -353,7 +357,8 @@ function summaryItem(label, value, tone, detail) {
 }
 
 function renderGroups(groups) {
-  elements.groupsMeta.textContent = `${groups.length} 个静态 Group · #数字为 Sub2API Group ID`;
+  const enabled = groups.filter((group) => group.enabled).length;
+  elements.groupsMeta.textContent = `${enabled} 个开启 / ${groups.length} 个静态 Group · #数字为 Sub2API Group ID`;
   if (groups.length === 0) {
     elements.groupGrid.replaceChildren(emptyState("暂无 Group 数据"));
     return;
@@ -364,6 +369,8 @@ function renderGroups(groups) {
 function groupCard(group) {
   const meta = groupStateMeta(group);
   const card = el("article", "group-card");
+  card.classList.toggle("is-disabled", !group.enabled);
+  card.classList.toggle("is-inactive", Boolean(group.enabled && !group.active));
   const title = el("div", "group-card-title");
   const groupID = textEl("span", "group-id", `#${displayValue(group.id)}`);
   groupID.title = "Sub2API Group ID；路由请求会作为 X-Gateway-Group-ID 发送";
@@ -376,15 +383,29 @@ function groupCard(group) {
   );
 
   const badge = textEl("span", `status-badge tone-${meta.tone}`, meta.label);
-  const header = node("div", "group-card-header", [title, badge]);
+  const controlKey = groupControlKey(group.id);
+  const groupSwitch = publishSwitch({
+    checked: Boolean(group.enabled),
+    pending: state.pendingControls.has(controlKey),
+    label: `${group.display_name || group.name || `Group ${group.id}`} 通路`,
+    onChange: (enabled) => updateGroupEnabled(group, enabled),
+  });
+  const headerActions = node("div", "group-card-actions", [badge, groupSwitch]);
+  const header = node("div", "group-card-header", [title, headerActions]);
   const details = el("dl", "group-details");
   const discovered = finiteNumber(group.discovered_count);
   const whitelist = finiteNumber(group.whitelist_count);
+  const enabledModels = finiteNumber(group.enabled_model_count);
+  const publishedModels = finiteNumber(group.published_count);
   const coverageTone = whitelist > 0 && discovered === whitelist ? "success" : discovered > 0 ? "warning" : "danger";
+  const enabledTone = enabledModels > 0 ? "success" : "warning";
+  const publishedTone = publishedModels === enabledModels && publishedModels > 0 ? "success" : publishedModels > 0 ? "warning" : "neutral";
   const requestMeta = requestOutcomeMeta(group.last_request);
   details.append(
     detailRow("访问密钥", group.key_configured ? "已配置" : "未配置", group.key_configured ? "success" : "danger"),
-    detailRow("模型覆盖", `${discovered} / ${whitelist}`, coverageTone),
+    detailRow("已启用模型", `${enabledModels} / ${whitelist}`, enabledTone),
+    detailRow("已发布模型", `${publishedModels} / ${whitelist}`, publishedTone),
+    detailRow("上游已发现", `${discovered} / ${whitelist}`, coverageTone),
     detailRow("目录状态", groupDirectoryStateText(group), meta.tone),
     detailRow("目录最近刷新", formatDateTime(group.last_success_at), ""),
     detailRow(
@@ -403,6 +424,83 @@ function groupCard(group) {
   }
   card.append(groupLastRequest(group.last_request));
   return card;
+}
+
+function groupControlKey(id) {
+  return `group:${id}`;
+}
+
+function modelControlKey(groupID, model) {
+  return `model:${groupID}:${model}`;
+}
+
+function publishSwitch({ checked, pending, label, onChange }) {
+  const button = el("button", "publish-switch");
+  button.type = "button";
+  button.setAttribute("role", "switch");
+  button.setAttribute("aria-checked", String(Boolean(checked)));
+  button.setAttribute("aria-label", `${label}：${checked ? "开启" : "关闭"}`);
+  button.classList.toggle("is-on", Boolean(checked));
+  button.classList.toggle("is-pending", Boolean(pending));
+  button.disabled = Boolean(pending);
+
+  const track = el("span", "toggle-track");
+  track.setAttribute("aria-hidden", "true");
+  track.append(el("span", "toggle-thumb"));
+  button.append(track, textEl("span", "toggle-label", pending ? "保存中" : checked ? "开启" : "关闭"));
+  button.addEventListener("click", () => onChange(!checked));
+  return button;
+}
+
+async function updateGroupEnabled(group, enabled) {
+  const controlKey = groupControlKey(group.id);
+  if (state.pendingControls.has(controlKey)) return;
+  state.pendingControls.add(controlKey);
+  renderGroups(state.overview?.groups ?? []);
+
+  try {
+    const result = await postJSON(API.groupEnabled(group.id), { enabled });
+    const name = group.display_name || group.name || `Group ${group.id}`;
+    const action = enabled ? "开启" : "关闭";
+    if (result.status === "applied_refresh_failed") {
+      showToast(`${name} 已${action}，但目录刷新失败；已保存设置`, "warning");
+    } else {
+      showToast(`${name} 已${action}，当前发布 ${finiteNumber(result.model_count)} 个模型`, "success");
+    }
+    await updateDashboard();
+  } catch (error) {
+    showToast(`Group 设置保存失败：${errorMessage(error)}`, "danger");
+  } finally {
+    state.pendingControls.delete(controlKey);
+    renderGroups(state.overview?.groups ?? []);
+  }
+}
+
+async function updateModelEnabled(route, enabled) {
+  const controlKey = modelControlKey(route.group_id, route.model);
+  if (state.pendingControls.has(controlKey)) return;
+  state.pendingControls.add(controlKey);
+  renderRoutes();
+
+  try {
+    const result = await postJSON(API.modelEnabled, {
+      group_id: route.group_id,
+      model: route.model,
+      enabled,
+    });
+    const action = enabled ? "发布" : "隐藏";
+    if (result.status === "applied_refresh_failed") {
+      showToast(`${route.model} 已${action}，但目录刷新失败；已保存设置`, "warning");
+    } else {
+      showToast(`${route.model} 已${action}，当前发布 ${finiteNumber(result.model_count)} 个模型`, "success");
+    }
+    await updateDashboard();
+  } catch (error) {
+    showToast(`模型设置保存失败：${errorMessage(error)}`, "danger");
+  } finally {
+    state.pendingControls.delete(controlKey);
+    renderRoutes();
+  }
 }
 
 function detailRow(label, value, tone, title = "") {
@@ -462,7 +560,7 @@ function renderRoutes() {
     : `显示 ${filtered.length} / ${routes.length} 条路由`;
 
   if (filtered.length === 0) {
-    elements.routesBody.replaceChildren(emptyTableRow(6, routes.length ? "没有符合筛选条件的路由" : "暂无路由数据"));
+    elements.routesBody.replaceChildren(emptyTableRow(7, routes.length ? "没有符合筛选条件的路由" : "暂无路由数据"));
     return;
   }
 
@@ -474,8 +572,17 @@ function routeRow(route, group) {
   const routeState = routeStateMeta(route, group);
   const catalog = catalogStateMeta(route.catalog_state);
   const lastRequest = route.last_request;
+  const controlKey = modelControlKey(route.group_id, route.model);
   const availabilityBadge = textEl("span", `status-badge tone-${routeState.tone}`, routeState.label);
   if (lastRequest?.at) availabilityBadge.title = `实测时间：${formatDateTime(lastRequest.at)}`;
+  row.classList.toggle("is-hidden", !route.group_enabled || !route.model_enabled);
+
+  const modelSwitch = publishSwitch({
+    checked: Boolean(route.model_enabled),
+    pending: state.pendingControls.has(controlKey),
+    label: `${route.model} 模型`,
+    onChange: (enabled) => updateModelEnabled(route, enabled),
+  });
 
   row.append(
     tableCell("模型", node("div", "cell-content", [textEl("span", "model-name", route.model || "—")])),
@@ -484,6 +591,7 @@ function routeRow(route, group) {
       textEl("span", "route-secondary", `#${displayValue(route.group_id)}`),
     ])),
     tableCell("平台", node("div", "cell-content", [textEl("span", "platform-label", route.platform || "—")])),
+    tableCell("发布", node("div", "cell-content", [modelSwitch])),
     tableCell("目录", node("div", "cell-content", [textEl("span", `status-badge tone-${catalog.tone}`, catalog.label)])),
     tableCell("可用性", node("div", "cell-content", [availabilityBadge])),
     tableCell("最近请求", routeRequestCell(lastRequest)),
@@ -614,10 +722,12 @@ async function refreshCatalog() {
     const result = await postJSON(API.refresh, {});
     const modelCount = finiteNumber(result.model_count);
     const failedGroups = Array.isArray(result.groups)
-      ? result.groups.filter((group) => !group.directory_fetch_ok).length
+      ? result.groups.filter((group) => group.active && !group.directory_fetch_ok).length
       : 0;
     if (result.status === "partial") {
-      showToast(`目录已刷新，共 ${modelCount} 个模型；${failedGroups} 个 Group 刷新失败或使用缓存`, "warning");
+      showToast(`目录已刷新，共 ${modelCount} 个模型；${failedGroups} 个启用 Group 刷新失败或使用缓存`, "warning");
+    } else if (result.status === "idle") {
+      showToast("当前没有启用的通路", "info");
     } else {
       showToast(`目录刷新完成，共 ${modelCount} 个模型`, "success");
     }
@@ -682,6 +792,7 @@ function iconForTone(tone) {
 
 function gatewayStateMeta(status, ready) {
   const value = String(status || "").toLowerCase();
+  if (value === "idle") return { label: "当前没有启用的通路", tone: "neutral" };
   if ((value === "ok" || value === "healthy" || value === "ready") && ready !== false) return { label: "运行正常", tone: "success" };
   if (value === "failed" || value === "error" || value === "unhealthy") return { label: "运行异常", tone: "danger" };
   if (!ready) return { label: "尚未就绪", tone: "warning" };
@@ -694,6 +805,8 @@ function catalogStateMeta(value, partial = false) {
   if (partial || stateValue === "partial") return { label: "部分可用", tone: "warning" };
   if (["ready", "ok", "healthy", "fresh", "available"].includes(stateValue)) return { label: "目录正常", tone: "success" };
   if (["refreshing", "loading", "warming"].includes(stateValue)) return { label: "正在刷新", tone: "info" };
+  if (stateValue === "disabled") return { label: "已关闭", tone: "neutral" };
+  if (["inactive", "idle"].includes(stateValue)) return { label: "暂无发布模型", tone: "neutral" };
   if (["stale", "degraded", "retained", "expired"].includes(stateValue)) return { label: stateValue === "expired" ? "目录已过期" : "缓存保留", tone: "warning" };
   if (["failed", "error", "unavailable", "unconfigured", "not_configured"].includes(stateValue)) return { label: stateValue === "unconfigured" || stateValue === "not_configured" ? "目录未配置" : "目录异常", tone: "danger" };
   if (["empty", "missing", "uninitialized", "unknown", ""].includes(stateValue)) return { label: "尚无目录", tone: "neutral" };
@@ -701,6 +814,8 @@ function catalogStateMeta(value, partial = false) {
 }
 
 function groupStateMeta(group) {
+  if (!group.enabled) return { label: "已关闭", tone: "neutral" };
+  if (!group.active) return { label: "未发布模型", tone: "neutral" };
   if (!group.key_configured) return { label: "缺少密钥", tone: "danger" };
   if (group.retained_after_error) {
     return group.last_error === "upstream_http_401"
@@ -722,6 +837,8 @@ function groupStateMeta(group) {
 }
 
 function groupDirectoryStateText(group) {
+  if (!group.enabled) return "已关闭，不刷新上游目录";
+  if (!group.active) return "没有启用的发布模型";
   if (group.retained_after_error) {
     return group.last_error === "upstream_http_401" ? "上游已拒绝 · 缓存保留" : "刷新失败 · 缓存保留";
   }
@@ -739,6 +856,8 @@ function groupErrorText(value) {
 }
 
 function routeStateMeta(route, group) {
+  if (!route.group_enabled) return { label: "随 Group 隐藏", tone: "neutral", category: "hidden" };
+  if (!route.model_enabled) return { label: "已隐藏", tone: "neutral", category: "hidden" };
   if (!route.configured) return { label: "未配置", tone: "danger", category: "blocked" };
   if (!group || !group.key_configured) return { label: "缺少密钥", tone: "danger", category: "blocked" };
   if (!group.cached_available) return { label: "不可路由", tone: "danger", category: "blocked" };
@@ -813,6 +932,8 @@ function endpointLabel(endpoint) {
 function reasonText(reason) {
   const labels = {
     model_not_configured: "模型未配置路由",
+    group_disabled: "目标 Group 已在 Gateway 中关闭",
+    model_disabled: "模型已在 Gateway 中隐藏",
     group_key_missing: "目标 Group 未配置访问密钥",
     model_not_in_catalog: "模型未出现在当前上游目录",
     group_unavailable: "目标 Group 当前不可用",

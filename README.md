@@ -15,13 +15,14 @@ CC Switch / Codex -> 127.0.0.1:4000 -> Sub2API
 ## What it provides
 
 - Exact model-to-group routing; no prefix guessing or cross-group fallback.
+- Persistent Group and per-model publishing switches in the Web console.
 - OpenAI-compatible `/v1/models`, `/v1/responses`, and
   `/v1/chat/completions` endpoints.
 - Transparent HTTP/SSE forwarding with TTFB, visible-text TTFT, and total-time
   measurements.
 - A local Web console at `http://127.0.0.1:4000/admin` for route visibility,
   model catalog status, request history, and CC Switch setup.
-- Docker deployment bound to loopback only.
+- Docker deployment bound to loopback only, with route state in a named volume.
 
 ## Repository layout
 
@@ -46,7 +47,9 @@ curl --noproxy '*' http://127.0.0.1:4000/health
 ```
 
 The Compose stack expects the external Docker network
-`sub2api_sub2api-network` and reaches Sub2API at `http://sub2api:8080`.
+`sub2api_sub2api-network`, reaches Sub2API at `http://sub2api:8080`, and stores
+Web publishing state in the `router-state` named volume. After changing which
+models are published, run **Fetch Models -> Save** in CC Switch.
 
 See [`gateway/README.md`](gateway/README.md) for API and routing behavior, and
 [`deploy/README.md`](deploy/README.md) for deployment and rollback procedures.

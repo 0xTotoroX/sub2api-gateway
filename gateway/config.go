@@ -16,6 +16,7 @@ const (
 	defaultConfigFilename       = "router.json"
 	defaultListenAddrEnv        = "GATEWAY_LISTEN_ADDR"
 	defaultUpstreamURLEnv       = "GATEWAY_UPSTREAM_URL"
+	defaultStatePathEnv         = "GATEWAY_STATE_PATH"
 	defaultRouterTokenEnv       = "GATEWAY_ROUTER_TOKEN"
 	legacyRouterTokenEnv        = "ROUTER_TOKEN"
 	defaultCacheTTLEnv          = "GATEWAY_MODEL_CACHE_TTL_SECONDS"
@@ -26,6 +27,7 @@ const (
 type Config struct {
 	ListenAddr                 string        `json:"listen_addr"`
 	UpstreamURL                string        `json:"upstream_url"`
+	StatePath                  string        `json:"state_path,omitempty"`
 	RouterToken                string        `json:"router_token,omitempty"`
 	RouterTokenEnv             string        `json:"router_token_env"`
 	ModelCacheTTLSeconds       int           `json:"model_cache_ttl_seconds"`
@@ -189,6 +191,9 @@ func applyEnvironment(cfg *Config) error {
 	}
 	if value := strings.TrimSpace(os.Getenv(defaultUpstreamURLEnv)); value != "" {
 		cfg.UpstreamURL = value
+	}
+	if value, ok := os.LookupEnv(defaultStatePathEnv); ok {
+		cfg.StatePath = strings.TrimSpace(value)
 	}
 	if cfg.RouterTokenEnv == "" {
 		cfg.RouterTokenEnv = defaultRouterTokenEnv

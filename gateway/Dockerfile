@@ -18,7 +18,9 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=$(go env GOARCH) \
 FROM alpine:3.21
 
 RUN addgroup -S gateway && adduser -S -G gateway gateway \
-    && apk add --no-cache ca-certificates wget
+    && apk add --no-cache ca-certificates wget \
+    && mkdir -p /var/lib/sub2api-router \
+    && chown gateway:gateway /var/lib/sub2api-router
 
 WORKDIR /app
 COPY --from=builder /out/gateway /usr/local/bin/gateway
