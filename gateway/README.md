@@ -242,15 +242,15 @@ curl --noproxy '*' -fsS http://127.0.0.1:4000/health | jq '{
 
 ## Live Snapshot
 
-Verified on 2026-07-22 at 11:52 CST:
+Verified on 2026-07-22 at 12:06 CST:
 
 - Sub2API Compose and the running binary are both on
   `weishaw/sub2api:0.1.162`
   (`27f094e0960ebd8e52de7ff7e763c6fec2ff4057`); the container is healthy.
-- The Gateway runs as `cc-stitch-router:0.4.0`, is bound only to
+- The Gateway runs as `sub2api-model-router:0.4.0`, is bound only to
   `127.0.0.1:4000`, is attached to `sub2api_sub2api-network`, and is
   container-healthy. Its publication state lives in the
-  `cc-stitch-router_router-state` named volume.
+  `sub2api-model-router_router-state` named volume.
 - `router.json` defines five static routes: GPT `#12`, Claude `#13`, Grok `#14`,
   DeepSeek `#15`, and Gemini `#16`. Refresh updates only those configured
   routes; it does not discover Sub2API Groups.
