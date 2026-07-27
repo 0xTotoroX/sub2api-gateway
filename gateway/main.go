@@ -15,27 +15,14 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	slog.SetDefault(logger)
 
-	cfg, configPath, err := LoadRuntimeConfig()
+	cfg, _, err := LoadRuntimeConfig()
 	if err != nil {
 		logger.Error("load_config_failed", "error", err)
 		os.Exit(1)
 	}
 	loader := func() (Config, error) {
-		if configPath == "" {
-			next := DefaultConfig()
-			if err := applyEnvironment(&next); err != nil {
-				return Config{}, err
-			}
-			return next, validateConfig(next)
-		}
-		next, err := LoadConfigFile(configPath)
-		if err != nil {
-			return Config{}, err
-		}
-		if err := applyEnvironment(&next); err != nil {
-			return Config{}, err
-		}
-		return next, validateConfig(next)
+		next, _, err := LoadRuntimeConfig()
+		return next, err
 	}
 
 	router, err := NewGateway(cfg, WithLogger(logger), WithConfigLoader(loader))

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -17,6 +18,7 @@ const (
 	defaultListenAddrEnv        = "GATEWAY_LISTEN_ADDR"
 	defaultUpstreamURLEnv       = "GATEWAY_UPSTREAM_URL"
 	defaultStatePathEnv         = "GATEWAY_STATE_PATH"
+	defaultSettingsPathEnv      = "GATEWAY_SETTINGS_PATH"
 	defaultRouterTokenEnv       = "GATEWAY_ROUTER_TOKEN"
 	legacyRouterTokenEnv        = "ROUTER_TOKEN"
 	defaultCacheTTLEnv          = "GATEWAY_MODEL_CACHE_TTL_SECONDS"
@@ -28,6 +30,7 @@ type Config struct {
 	ListenAddr                 string        `json:"listen_addr"`
 	UpstreamURL                string        `json:"upstream_url"`
 	StatePath                  string        `json:"state_path,omitempty"`
+	SettingsPath               string        `json:"settings_path,omitempty"`
 	RouterToken                string        `json:"router_token,omitempty"`
 	RouterTokenEnv             string        `json:"router_token_env"`
 	ModelCacheTTLSeconds       int           `json:"model_cache_ttl_seconds"`
@@ -45,6 +48,7 @@ type GroupConfig struct {
 	KeyEnv      string   `json:"key_env"`
 	Models      []string `json:"models"`
 	Key         string   `json:"-"`
+	KeySource   string   `json:"-"`
 }
 
 func DefaultConfig() Config {
@@ -55,7 +59,7 @@ func DefaultConfig() Config {
 		ModelCacheTTLSeconds:       300,
 		ModelFetchTimeoutSeconds:   15,
 		ModelCacheRetentionSeconds: 24 * 60 * 60,
-		MaxBodyBytes:               8 << 20,
+		MaxBodyBytes:               0,
 		Groups: []GroupConfig{
 			{
 				ID:       12,
@@ -146,20 +150,30 @@ func LoadRuntimeConfig() (Config, string, error) {
 	}
 	if path == "" {
 		cfg := DefaultConfig()
-		if err := applyEnvironment(&cfg); err != nil {
+		if err := finalizeRuntimeConfig(&cfg); err != nil {
 			return Config{}, "", err
 		}
-		return cfg, "", validateConfig(cfg)
+		return cfg, "", nil
 	}
 
 	cfg, err := LoadConfigFile(path)
 	if err != nil {
 		return Config{}, path, err
 	}
-	if err := applyEnvironment(&cfg); err != nil {
+	if err := finalizeRuntimeConfig(&cfg); err != nil {
 		return Config{}, path, err
 	}
-	return cfg, path, validateConfig(cfg)
+	return cfg, path, nil
+}
+
+func finalizeRuntimeConfig(cfg *Config) error {
+	if err := applyEnvironment(cfg); err != nil {
+		return err
+	}
+	if _, err := applyRuntimeSettings(cfg); err != nil {
+		return err
+	}
+	return validateConfig(*cfg)
 }
 
 func LoadConfigFile(path string) (Config, error) {
@@ -195,6 +209,12 @@ func applyEnvironment(cfg *Config) error {
 	if value, ok := os.LookupEnv(defaultStatePathEnv); ok {
 		cfg.StatePath = strings.TrimSpace(value)
 	}
+	if value, ok := os.LookupEnv(defaultSettingsPathEnv); ok {
+		cfg.SettingsPath = strings.TrimSpace(value)
+	}
+	if cfg.SettingsPath == "" && cfg.StatePath != "" {
+		cfg.SettingsPath = filepath.Join(filepath.Dir(cfg.StatePath), "settings.json")
+	}
 	if cfg.RouterTokenEnv == "" {
 		cfg.RouterTokenEnv = defaultRouterTokenEnv
 	}
@@ -227,10 +247,14 @@ func applyEnvironment(cfg *Config) error {
 
 	for i := range cfg.Groups {
 		cfg.Groups[i].Key = ""
+		cfg.Groups[i].KeySource = ""
 		if cfg.Groups[i].KeyEnv == "" {
 			continue
 		}
 		cfg.Groups[i].Key = strings.TrimSpace(os.Getenv(cfg.Groups[i].KeyEnv))
+		if cfg.Groups[i].Key != "" {
+			cfg.Groups[i].KeySource = "environment"
+		}
 	}
 	return nil
 }
@@ -260,8 +284,8 @@ func validateConfig(cfg Config) error {
 	if cfg.ModelCacheRetentionSeconds <= 0 {
 		return errors.New("model_cache_retention_seconds must be positive")
 	}
-	if cfg.MaxBodyBytes <= 0 {
-		return errors.New("max_body_bytes must be positive")
+	if cfg.MaxBodyBytes < 0 {
+		return errors.New("max_body_bytes must be non-negative")
 	}
 	if strings.TrimSpace(cfg.RouterToken) == "" {
 		return errors.New("router token is required")
@@ -288,12 +312,10 @@ func validateConfig(cfg Config) error {
 			return fmt.Errorf("duplicate group id %d", group.ID)
 		}
 		ids[group.ID] = struct{}{}
-		if group.Name == "" || group.Platform == "" || group.KeyEnv == "" || group.Key == "" {
-			return fmt.Errorf("group %d requires name, platform, key_env, and key", group.ID)
+		if group.Name == "" || group.Platform == "" || group.KeyEnv == "" {
+			return fmt.Errorf("group %d requires name, platform, and key_env", group.ID)
 		}
-		if len(group.Models) == 0 {
-			return fmt.Errorf("group %d requires at least one model", group.ID)
-		}
+		// group.Models is an optional seed/preference list, not an inference allowlist.
 		seen := make(map[string]struct{}, len(group.Models))
 		for modelIndex, model := range group.Models {
 			model = strings.TrimSpace(model)

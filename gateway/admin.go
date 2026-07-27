@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -117,6 +119,39 @@ type adminClientConfigResponse struct {
 	SupportsWebSockets bool   `json:"supports_websockets"`
 }
 
+type adminSettingsResponse struct {
+	UpstreamURL string               `json:"upstream_url"`
+	Persisted   bool                 `json:"persisted"`
+	Groups      []adminSettingsGroup `json:"groups"`
+}
+
+type adminSettingsGroup struct {
+	ID            int    `json:"id"`
+	Name          string `json:"name"`
+	DisplayName   string `json:"display_name"`
+	Platform      string `json:"platform"`
+	KeyConfigured bool   `json:"key_configured"`
+	KeySource     string `json:"key_source"`
+}
+
+type adminSettingsUpdateRequest struct {
+	UpstreamURL string                     `json:"upstream_url"`
+	Groups      []adminSettingsGroupUpdate `json:"groups"`
+}
+
+type adminSettingsGroupUpdate struct {
+	ID       int    `json:"id"`
+	Key      string `json:"key"`
+	ClearKey bool   `json:"clear_key"`
+}
+
+type adminSettingsUpdateResponse struct {
+	Status       string                `json:"status"`
+	ModelCount   int                   `json:"model_count"`
+	RefreshError string                `json:"refresh_error,omitempty"`
+	Settings     adminSettingsResponse `json:"settings"`
+}
+
 type adminEnabledRequest struct {
 	Enabled *bool `json:"enabled"`
 }
@@ -177,6 +212,7 @@ func (g *Gateway) adminOverview(now time.Time) adminOverviewResponse {
 		catalogState := adminGroupCatalogState(now, cache, group, state, groupControl)
 		discovered := discoveredModelSet(cached)
 		enabledModels := enabledModelCount(group, groupControl)
+		disabledModels := disabledModelCount(group, groupControl)
 		groupOverview := adminGroupOverview{
 			ID:                 group.ID,
 			Name:               group.Name,
@@ -187,7 +223,7 @@ func (g *Gateway) adminOverview(now time.Time) adminOverviewResponse {
 			Active:             active,
 			WhitelistCount:     len(group.Models),
 			EnabledModelCount:  enabledModels,
-			DisabledModelCount: len(group.Models) - enabledModels,
+			DisabledModelCount: disabledModels,
 			PublishedCount:     publishedCount,
 			DiscoveredCount:    len(discovered),
 			CatalogState:       catalogState,
@@ -204,14 +240,32 @@ func (g *Gateway) adminOverview(now time.Time) adminOverviewResponse {
 		}
 		groups = append(groups, groupOverview)
 
+		seedSet := make(map[string]struct{}, len(group.Models))
+		routeModels := make([]string, 0, len(group.Models)+len(discovered))
 		for _, model := range group.Models {
-			modelEnabled := groupControl.Models[model]
+			seedSet[model] = struct{}{}
+			routeModels = append(routeModels, model)
+		}
+		discoveredIDs := make([]string, 0, len(discovered))
+		for model := range discovered {
+			discoveredIDs = append(discoveredIDs, model)
+		}
+		sort.Strings(discoveredIDs)
+		for _, model := range discoveredIDs {
+			if _, ok := seedSet[model]; ok {
+				continue
+			}
+			routeModels = append(routeModels, model)
+		}
+		for _, model := range routeModels {
+			_, inSeed := seedSet[model]
+			modelEnabled := modelIsPublished(groupControl, model)
 			route := adminRouteOverview{
 				Model:        model,
 				GroupID:      group.ID,
 				GroupName:    group.DisplayName,
 				Platform:     group.Platform,
-				Configured:   true,
+				Configured:   inSeed,
 				GroupEnabled: enabled,
 				ModelEnabled: modelEnabled,
 				CatalogState: catalogState,
@@ -248,7 +302,7 @@ func (g *Gateway) adminOverview(now time.Time) adminOverviewResponse {
 			DisabledGroups:   len(cfg.Groups) - enabledGroups,
 			ActiveGroups:     activeGroups,
 			AvailableGroups:  availableGroups,
-			MonitorURL:       "http://127.0.0.1:8080/admin/channels/monitor",
+			MonitorURL:       adminMonitorURL(cfg.UpstreamURL),
 		},
 		Catalog: adminCatalogOverview{
 			State:       catalogState,
@@ -304,7 +358,11 @@ func (g *Gateway) handleAdminResolve(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cfg := g.snapshotConfig()
-	group, matched := groupForModel(cfg, request.Model)
+	g.cacheMu.Lock()
+	cache := cloneModelCache(g.cache)
+	g.cacheMu.Unlock()
+	controlState := g.snapshotRouteControlState()
+	group, matched, disabledOwner := groupForModel(cfg, controlState, cache, request.Model)
 	response := adminResolveResponse{
 		Matched:      matched,
 		Model:        request.Model,
@@ -312,15 +370,24 @@ func (g *Gateway) handleAdminResolve(w http.ResponseWriter, r *http.Request) {
 		UpstreamPath: path,
 	}
 	if !matched {
+		if disabledOwner.ID != 0 {
+			response.Group = &adminRouteTarget{
+				ID:          disabledOwner.ID,
+				Name:        disabledOwner.Name,
+				DisplayName: disabledOwner.DisplayName,
+				Platform:    disabledOwner.Platform,
+			}
+			response.CatalogState = "disabled"
+			response.Reason = "group_disabled"
+			writeJSON(w, http.StatusOK, response)
+			return
+		}
 		response.CatalogState = "not_configured"
 		response.Reason = "model_not_configured"
 		writeJSON(w, http.StatusOK, response)
 		return
 	}
 
-	g.cacheMu.Lock()
-	cache := cloneModelCache(g.cache)
-	g.cacheMu.Unlock()
 	state := cache.GroupStates[group.ID]
 	control, controlKnown := g.routeControlForGroup(group.ID)
 	response.Group = &adminRouteTarget{
@@ -331,24 +398,25 @@ func (g *Gateway) handleAdminResolve(w http.ResponseWriter, r *http.Request) {
 	}
 	response.KeyConfigured = group.Key != ""
 	response.GroupEnabled = controlKnown && control.Enabled
-	response.ModelEnabled = controlKnown && control.Models[request.Model]
+	response.ModelEnabled = controlKnown && modelIsPublished(control, request.Model)
 	response.CatalogState = adminGroupCatalogState(time.Now(), cache, group, state, control)
 	_, response.Discovered = discoveredModelSet(cache.GroupModels[group.ID])[request.Model]
-	response.Routable = response.GroupEnabled && response.ModelEnabled && response.KeyConfigured && response.Discovered && state.Available
+	// Publish switches only affect catalog exposure, not direct inference routability.
+	response.Routable = response.GroupEnabled && response.KeyConfigured && response.Discovered && state.Available
 	if endpoint == "responses" && strings.EqualFold(group.Platform, "anthropic") {
-		response.CompatibilityFilter = "anthropic_hosted_search"
+		response.CompatibilityFilter = "anthropic_hosted_search,anthropic_namespace_flatten"
 	}
 	switch {
 	case !response.GroupEnabled:
 		response.Reason = "group_disabled"
-	case !response.ModelEnabled:
-		response.Reason = "model_disabled"
 	case !response.KeyConfigured:
 		response.Reason = "group_key_missing"
 	case !response.Discovered:
 		response.Reason = "model_not_in_catalog"
 	case !state.Available:
 		response.Reason = "group_unavailable"
+	case !response.ModelEnabled:
+		response.Reason = "unpublished"
 	}
 	writeJSON(w, http.StatusOK, response)
 }
@@ -367,13 +435,157 @@ func (g *Gateway) handleAdminClientConfig(w http.ResponseWriter, r *http.Request
 	cfg := g.snapshotConfig()
 	control := g.snapshotRouteControlState()
 	writeJSON(w, http.StatusOK, adminClientConfigResponse{
-		ProviderName:       "Sub2API Router",
+		ProviderName:       "Sub2API Bridge",
 		BaseURL:            adminBaseURL(r),
 		APIKey:             cfg.RouterToken,
 		DefaultModel:       adminDefaultModel(cfg, control),
 		WireAPI:            "responses",
 		SupportsWebSockets: false,
 	})
+}
+
+func (g *Gateway) handleAdminSettings(w http.ResponseWriter, _ *http.Request) {
+	cfg := g.snapshotConfig()
+	response, err := adminSettingsSnapshot(cfg)
+	if err != nil {
+		g.logger.Error("runtime_settings_read_failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "server_error", "failed to read runtime settings", "")
+		return
+	}
+	writeJSON(w, http.StatusOK, response)
+}
+
+func (g *Gateway) handleAdminSettingsUpdate(w http.ResponseWriter, r *http.Request) {
+	if !authorizeAdminPost(w, r) {
+		return
+	}
+	body, err := readBody(r.Body, 128<<10)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "failed to read request body", "")
+		return
+	}
+	var request adminSettingsUpdateRequest
+	if err := decodeSingleJSON(body, &request); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "request body must be valid JSON", "")
+		return
+	}
+
+	current := g.snapshotConfig()
+	if strings.TrimSpace(current.SettingsPath) == "" {
+		writeError(w, http.StatusServiceUnavailable, "server_error", "runtime settings persistence is not configured", "")
+		return
+	}
+	settings, found, err := loadRuntimeSettings(current.SettingsPath)
+	if err != nil {
+		g.logger.Error("runtime_settings_load_failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "server_error", "failed to load runtime settings", "")
+		return
+	}
+	if !found {
+		settings = runtimeSettings{
+			Version:   runtimeSettingsVersion,
+			GroupKeys: make(map[string]string),
+		}
+	}
+	if settings.GroupKeys == nil {
+		settings.GroupKeys = make(map[string]string)
+	}
+
+	next := cloneConfig(current)
+	next.UpstreamURL = strings.TrimSpace(request.UpstreamURL)
+	settings.UpstreamURL = next.UpstreamURL
+	configured := make(map[int]int, len(next.Groups))
+	for index, group := range next.Groups {
+		configured[group.ID] = index
+	}
+	seen := make(map[int]struct{}, len(request.Groups))
+	for _, update := range request.Groups {
+		index, ok := configured[update.ID]
+		if !ok || update.ID <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "settings contain an unknown group id", "group_id")
+			return
+		}
+		if _, duplicate := seen[update.ID]; duplicate {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "settings contain a duplicate group id", "group_id")
+			return
+		}
+		seen[update.ID] = struct{}{}
+		key := strings.TrimSpace(update.Key)
+		if len(key) > 8192 {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "group key is too long", "key")
+			return
+		}
+		if update.ClearKey && key != "" {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "clear_key and key cannot be set together", "key")
+			return
+		}
+		if !update.ClearKey && key == "" {
+			continue
+		}
+		settings.GroupKeys[strconv.Itoa(update.ID)] = key
+		next.Groups[index].Key = key
+		next.Groups[index].KeySource = "settings"
+	}
+	if err := validateConfig(next); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error(), "")
+		return
+	}
+	if err := persistRuntimeSettings(current.SettingsPath, settings); err != nil {
+		g.logger.Error("runtime_settings_persist_failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "server_error", "failed to save runtime settings", "")
+		return
+	}
+
+	g.configMu.Lock()
+	g.config = cloneConfig(next)
+	g.configMu.Unlock()
+	g.invalidateModelCache()
+	models, _, refreshErr := g.models(r.Context(), true)
+	status := "saved"
+	refreshError := ""
+	if refreshErr != nil {
+		status = "saved_refresh_failed"
+		refreshError = refreshErr.Error()
+	}
+	response, snapshotErr := adminSettingsSnapshot(next)
+	if snapshotErr != nil {
+		g.logger.Error("runtime_settings_snapshot_failed", "error", snapshotErr)
+		writeError(w, http.StatusInternalServerError, "server_error", "settings were saved but could not be read back", "")
+		return
+	}
+	writeJSON(w, http.StatusOK, adminSettingsUpdateResponse{
+		Status:       status,
+		ModelCount:   len(models),
+		RefreshError: refreshError,
+		Settings:     response,
+	})
+}
+
+func adminSettingsSnapshot(cfg Config) (adminSettingsResponse, error) {
+	_, persisted, err := loadRuntimeSettings(cfg.SettingsPath)
+	if err != nil {
+		return adminSettingsResponse{}, err
+	}
+	groups := make([]adminSettingsGroup, 0, len(cfg.Groups))
+	for _, group := range cfg.Groups {
+		source := group.KeySource
+		if source == "" {
+			source = "missing"
+		}
+		groups = append(groups, adminSettingsGroup{
+			ID:            group.ID,
+			Name:          group.Name,
+			DisplayName:   group.DisplayName,
+			Platform:      group.Platform,
+			KeyConfigured: group.Key != "",
+			KeySource:     source,
+		})
+	}
+	return adminSettingsResponse{
+		UpstreamURL: sanitizedURL(cfg.UpstreamURL),
+		Persisted:   persisted,
+		Groups:      groups,
+	}, nil
 }
 
 func (g *Gateway) handleAdminGroupEnabled(w http.ResponseWriter, r *http.Request) {
@@ -464,6 +676,28 @@ func adminBaseURL(r *http.Request) string {
 		scheme = "https"
 	}
 	return scheme + "://" + r.Host + "/v1"
+}
+
+func adminMonitorURL(upstream string) string {
+	target, err := url.Parse(strings.TrimSpace(upstream))
+	if err != nil || target.Hostname() == "" {
+		return ""
+	}
+	host := target.Hostname()
+	if host == "sub2api" || host == "host.docker.internal" || host == "localhost" {
+		host = "127.0.0.1"
+	}
+	if port := target.Port(); port != "" {
+		target.Host = net.JoinHostPort(host, port)
+	} else {
+		target.Host = host
+	}
+	target.User = nil
+	target.Path = "/admin/channels/monitor"
+	target.RawPath = ""
+	target.RawQuery = ""
+	target.Fragment = ""
+	return target.String()
 }
 
 func adminDefaultModel(cfg Config, control routeControlState) string {

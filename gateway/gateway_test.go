@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -182,9 +183,20 @@ func TestUpstreamRedirectsAreNotFollowed(t *testing.T) {
 }
 
 func TestProxyRejectsUnknownAndUnconfiguredModels(t *testing.T) {
-	var calls atomic.Int32
+	var proxyCalls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
+			key := r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "application/json")
+			switch key {
+			case "Bearer gpt-secret":
+				_, _ = io.WriteString(w, `{"data":[{"id":"gpt-test"}]}`)
+			default:
+				http.Error(w, "bad key", http.StatusUnauthorized)
+			}
+			return
+		}
+		proxyCalls.Add(1)
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer upstream.Close()
@@ -199,7 +211,8 @@ func TestProxyRejectsUnknownAndUnconfiguredModels(t *testing.T) {
 		wantStatus int
 	}{
 		{model: "unknown", wantStatus: http.StatusNotFound},
-		{model: "deepseek-test", wantStatus: http.StatusServiceUnavailable},
+		// deepseek group has no key, so it never discovers models and stays unroutable.
+		{model: "deepseek-test", wantStatus: http.StatusNotFound},
 	}
 	for _, test := range tests {
 		request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"`+test.model+`"}`))
@@ -207,11 +220,154 @@ func TestProxyRejectsUnknownAndUnconfiguredModels(t *testing.T) {
 		recorder := httptest.NewRecorder()
 		gateway.Handler().ServeHTTP(recorder, request)
 		if recorder.Code != test.wantStatus {
-			t.Errorf("model %q status = %d, want %d", test.model, recorder.Code, test.wantStatus)
+			t.Errorf("model %q status = %d body=%s, want %d", test.model, recorder.Code, recorder.Body.String(), test.wantStatus)
 		}
 	}
-	if got := calls.Load(); got != 0 {
-		t.Fatalf("upstream calls = %d, want 0", got)
+	if got := proxyCalls.Load(); got != 0 {
+		t.Fatalf("proxy upstream calls = %d, want 0", got)
+	}
+}
+
+func TestProxyRejectionsExposeAndRecordDiagnostics(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			_, _ = io.WriteString(w, `{"data":[{"id":"gpt-test"},{"id":"deepseek-test"}]}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer upstream.Close()
+
+	gateway := newTestGateway(t, testConfig(upstream.URL), upstream.Client())
+	cases := []struct {
+		name   string
+		body   string
+		auth   string
+		status int
+		code   string
+		phase  string
+		param  string
+	}{
+		{name: "invalid token", body: `{"model":"gpt-test"}`, auth: "Bearer wrong", status: http.StatusUnauthorized, code: "invalid_gateway_token", phase: "authentication"},
+		{name: "empty body", auth: "Bearer router-secret", status: http.StatusBadRequest, code: "request_body_empty", phase: "request_validation"},
+		{name: "invalid json", body: "{", auth: "Bearer router-secret", status: http.StatusBadRequest, code: "request_body_invalid_json", phase: "request_validation"},
+		{name: "missing model", body: `{}`, auth: "Bearer router-secret", status: http.StatusBadRequest, code: "model_missing", phase: "request_validation", param: "model"},
+		{name: "unknown model", body: `{"model":"not-configured"}`, auth: "Bearer router-secret", status: http.StatusNotFound, code: "model_not_configured", phase: "routing", param: "model"},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(test.body))
+			request.Header.Set("Authorization", test.auth)
+			request.Header.Set("X-Request-ID", "diag-"+strings.ReplaceAll(test.name, " ", "-"))
+			recorder := httptest.NewRecorder()
+			gateway.Handler().ServeHTTP(recorder, request)
+			if recorder.Code != test.status {
+				t.Fatalf("status = %d body=%s, want %d", recorder.Code, recorder.Body.String(), test.status)
+			}
+			if got := recorder.Header().Get(errorSourceHeader); got != "gateway" {
+				t.Fatalf("error source = %q, want gateway", got)
+			}
+			if got := recorder.Header().Get(errorPhaseHeader); got != test.phase {
+				t.Fatalf("error phase = %q, want %q", got, test.phase)
+			}
+			if got := recorder.Header().Get(errorCodeHeader); got != test.code {
+				t.Fatalf("error code header = %q, want %q", got, test.code)
+			}
+			var response struct {
+				Error struct {
+					Code  string `json:"code"`
+					Param string `json:"param"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			if response.Error.Code != test.code || response.Error.Param != test.param {
+				t.Fatalf("error body = %#v, want code=%q param=%q", response.Error, test.code, test.param)
+			}
+			records := gateway.requests.list(1)
+			if len(records) != 1 {
+				t.Fatalf("records = %#v", records)
+			}
+			record := records[0]
+			if record.RequestID != request.Header.Get("X-Request-ID") || record.ErrorCode != test.code || record.ErrorSource != "gateway" || record.ErrorPhase != test.phase {
+				t.Fatalf("diagnostic record = %#v", record)
+			}
+			if test.name != "invalid token" && record.RequestBytes != int64(len(test.body)) {
+				t.Fatalf("request bytes = %d, want %d", record.RequestBytes, len(test.body))
+			}
+		})
+	}
+}
+
+func TestProxyUpstreamErrorsExposeDiagnosticsAndPreserveRequestID(t *testing.T) {
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/v1/models":
+				return jsonHTTPResponse(http.StatusOK, `{"data":[{"id":"gpt-test"}]}`), nil
+			case "/v1/responses":
+				response := jsonHTTPResponse(http.StatusTooManyRequests, `{"error":{"message":"quota"}}`)
+				response.Header.Set("X-Request-ID", "different-upstream-id")
+				response.Header.Set(errorSourceHeader, "untrusted")
+				return response, nil
+			default:
+				return jsonHTTPResponse(http.StatusNotFound, `{}`), nil
+			}
+		}),
+	}
+	cfg := testConfig("http://upstream.test")
+	cfg.Groups = cfg.Groups[:1]
+	gateway := newTestGateway(t, cfg, client)
+	request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-test"}`))
+	request.Header.Set("Authorization", "Bearer router-secret")
+	request.Header.Set("X-Request-ID", "diag-upstream-429")
+	recorder := httptest.NewRecorder()
+	gateway.Handler().ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusTooManyRequests || recorder.Body.String() != `{"error":{"message":"quota"}}` {
+		t.Fatalf("upstream response = status %d body %s", recorder.Code, recorder.Body.String())
+	}
+	if recorder.Header().Get("X-Request-ID") != "diag-upstream-429" || recorder.Header().Get(errorSourceHeader) != "upstream" || recorder.Header().Get(errorPhaseHeader) != "upstream_response" || recorder.Header().Get(errorCodeHeader) != "upstream_http_429" {
+		t.Fatalf("diagnostic headers = %#v", recorder.Header())
+	}
+	record := gateway.requests.list(1)[0]
+	if record.ErrorCode != "upstream_http_429" || record.ErrorSource != "upstream" || record.ErrorPhase != "upstream_response" {
+		t.Fatalf("diagnostic record = %#v", record)
+	}
+}
+
+func TestProxyTransportErrorsExposeDiagnostics(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		err    error
+		status int
+		code   string
+	}{
+		{name: "connect", err: errors.New("dial failed"), status: http.StatusBadGateway, code: "upstream_connect_failed"},
+		{name: "timeout", err: context.DeadlineExceeded, status: http.StatusGatewayTimeout, code: "upstream_timeout"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/v1/models" {
+					return jsonHTTPResponse(http.StatusOK, `{"data":[{"id":"gpt-test"}]}`), nil
+				}
+				return nil, test.err
+			})}
+			cfg := testConfig("http://upstream.test")
+			cfg.Groups = cfg.Groups[:1]
+			gateway := newTestGateway(t, cfg, client)
+			request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-test"}`))
+			request.Header.Set("Authorization", "Bearer router-secret")
+			recorder := httptest.NewRecorder()
+			gateway.Handler().ServeHTTP(recorder, request)
+			if recorder.Code != test.status || recorder.Header().Get(errorSourceHeader) != "transport" || recorder.Header().Get(errorPhaseHeader) != "upstream_connect" || recorder.Header().Get(errorCodeHeader) != test.code {
+				t.Fatalf("response = status %d headers %#v", recorder.Code, recorder.Header())
+			}
+			if record := gateway.requests.list(1)[0]; record.ErrorCode != test.code || record.ErrorSource != "transport" || record.ErrorPhase != "upstream_connect" {
+				t.Fatalf("diagnostic record = %#v", record)
+			}
+		})
 	}
 }
 
@@ -390,7 +546,7 @@ func TestBusinessEndpointsRequireRouterToken(t *testing.T) {
 	}
 }
 
-func TestModelsUsesExactWhitelistAndCache(t *testing.T) {
+func TestModelsPublishesDiscoveredUpstreamModelsAndCaches(t *testing.T) {
 	var mu sync.Mutex
 	calls := map[string]int{}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -428,16 +584,25 @@ func TestModelsUsesExactWhitelistAndCache(t *testing.T) {
 		for _, model := range response.Data {
 			got = append(got, model.ID)
 		}
-		want := []string{"deepseek-test", "gpt-test"}
+		want := []string{"deepseek-test", "gpt-test", "not-allowed", "other"}
 		if strings.Join(got, ",") != strings.Join(want, ",") {
 			t.Fatalf("models = %v, want %v", got, want)
 		}
 	}
 
+	// Direct inference should also accept discovered non-seed models.
+	proxy := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"not-allowed"}`))
+	proxy.Header.Set("Authorization", "Bearer router-secret")
+	proxyRecorder := httptest.NewRecorder()
+	gateway.Handler().ServeHTTP(proxyRecorder, proxy)
+	if proxyRecorder.Code != http.StatusOK {
+		t.Fatalf("discovered model proxy status=%d body=%s", proxyRecorder.Code, proxyRecorder.Body.String())
+	}
+
 	mu.Lock()
 	defer mu.Unlock()
-	if calls["Bearer gpt-secret"] != 1 || calls["Bearer deepseek-secret"] != 1 {
-		t.Fatalf("model fetch calls = %#v, want one per group", calls)
+	if calls["Bearer gpt-secret"] < 1 || calls["Bearer deepseek-secret"] < 1 {
+		t.Fatalf("model fetch calls = %#v, want at least one per group", calls)
 	}
 }
 
@@ -739,6 +904,9 @@ func TestProxyClassifiesSSECopyErrorsAroundTerminalEvent(t *testing.T) {
 			if len(records) != 1 || records[0].ErrorCode != test.wantErrorCode {
 				t.Fatalf("request records = %#v, want error_code %q", records, test.wantErrorCode)
 			}
+			if test.wantErrorCode == "response_copy_failed" && (records[0].ErrorSource != "transport" || records[0].ErrorPhase != "response_stream") {
+				t.Fatalf("copy error diagnostics = %#v", records[0])
+			}
 		})
 	}
 }
@@ -1000,9 +1168,38 @@ func TestDefaultConfigUsesLoopbackListener(t *testing.T) {
 	if got := DefaultConfig().ListenAddr; got != "127.0.0.1:4000" {
 		t.Fatalf("default listen address = %q, want loopback", got)
 	}
+	if got := DefaultConfig().MaxBodyBytes; got != 0 {
+		t.Fatalf("default max body bytes = %d, want unlimited", got)
+	}
 }
 
-func TestValidateConfigRejectsDuplicateModelsAndMissingKeys(t *testing.T) {
+func TestReadBodySupportsUnlimitedAndBoundedModes(t *testing.T) {
+	body := bytes.Repeat([]byte("x"), 2048)
+	got, err := readBody(bytes.NewReader(body), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, body) {
+		t.Fatal("unlimited body changed")
+	}
+	if _, err := readBody(bytes.NewReader(body), 1024); err != errBodyTooLarge {
+		t.Fatalf("bounded read error = %v, want %v", err, errBodyTooLarge)
+	}
+}
+
+func TestValidateConfigRejectsDuplicateModelsAndAllowsPendingKeys(t *testing.T) {
+	unlimited := testConfig("http://127.0.0.1:8080")
+	unlimited.MaxBodyBytes = 0
+	if err := validateConfig(unlimited); err != nil {
+		t.Fatalf("unlimited body validation error = %v", err)
+	}
+
+	negativeLimit := testConfig("http://127.0.0.1:8080")
+	negativeLimit.MaxBodyBytes = -1
+	if err := validateConfig(negativeLimit); err == nil || !strings.Contains(err.Error(), "non-negative") {
+		t.Fatalf("negative body limit validation error = %v", err)
+	}
+
 	duplicate := testConfig("http://127.0.0.1:8080")
 	duplicate.Groups[1].Models = []string{"gpt-test"}
 	if err := validateConfig(duplicate); err == nil || !strings.Contains(err.Error(), "assigned") {
@@ -1011,8 +1208,14 @@ func TestValidateConfigRejectsDuplicateModelsAndMissingKeys(t *testing.T) {
 
 	missingKey := testConfig("http://127.0.0.1:8080")
 	missingKey.Groups[0].Key = ""
-	if err := validateConfig(missingKey); err == nil || !strings.Contains(err.Error(), "key_env") {
-		t.Fatalf("missing key validation error = %v", err)
+	if err := validateConfig(missingKey); err != nil {
+		t.Fatalf("pending key validation error = %v", err)
+	}
+
+	missingKeyEnv := testConfig("http://127.0.0.1:8080")
+	missingKeyEnv.Groups[0].KeyEnv = ""
+	if err := validateConfig(missingKeyEnv); err == nil || !strings.Contains(err.Error(), "key_env") {
+		t.Fatalf("missing key env validation error = %v", err)
 	}
 
 	overlongModel := testConfig("http://127.0.0.1:8080")

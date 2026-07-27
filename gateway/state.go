@@ -92,10 +92,7 @@ func validatePersistedRouteControlState(stored persistedRouteControlState, cfg C
 			return fmt.Errorf("gateway state contains unknown group id %d", groupID)
 		}
 
-		allowedModels := make(map[string]struct{}, len(group.Models))
-		for _, model := range group.Models {
-			allowedModels[model] = struct{}{}
-		}
+		_ = group
 		models := stored.Groups[rawID].Models
 		modelKeys := make([]string, 0, len(models))
 		for model := range models {
@@ -106,8 +103,8 @@ func validatePersistedRouteControlState(stored persistedRouteControlState, cfg C
 			if strings.TrimSpace(model) == "" {
 				return fmt.Errorf("gateway state group %d contains an empty model id", groupID)
 			}
-			if _, ok := allowedModels[model]; !ok {
-				return fmt.Errorf("gateway state group %d contains unknown model %q", groupID, model)
+			if len(model) > maxModelIDBytes {
+				return fmt.Errorf("gateway state group %d model %q must not exceed %d bytes", groupID, model, maxModelIDBytes)
 			}
 		}
 	}
@@ -130,10 +127,15 @@ func routeControlStateFromPersisted(stored persistedRouteControlState, cfg Confi
 	state := routeControlState{Groups: make(map[int]groupControlState, len(cfg.Groups))}
 	for _, group := range cfg.Groups {
 		persisted, ok := stored.Groups[strconv.Itoa(group.ID)]
-		models := make(map[string]bool, len(group.Models))
+		models := make(map[string]bool)
 		if ok {
+			for model, enabled := range persisted.Models {
+				models[model] = enabled
+			}
 			for _, model := range group.Models {
-				models[model] = persisted.Models[model]
+				if _, known := models[model]; !known {
+					models[model] = false
+				}
 			}
 			state.Groups[group.ID] = groupControlState{Enabled: persisted.Enabled, Models: models}
 			continue
@@ -150,13 +152,16 @@ func reconcileRouteControlState(current routeControlState, cfg Config, enableNew
 	next := routeControlState{Groups: make(map[int]groupControlState, len(cfg.Groups))}
 	for _, group := range cfg.Groups {
 		previous, exists := current.Groups[group.ID]
-		models := make(map[string]bool, len(group.Models))
-		for _, model := range group.Models {
-			enabled, known := previous.Models[model]
-			if !exists || !known {
-				enabled = enableNew
+		models := make(map[string]bool)
+		if exists {
+			for model, enabled := range previous.Models {
+				models[model] = enabled
 			}
-			models[model] = enabled
+		}
+		for _, model := range group.Models {
+			if _, known := models[model]; !known {
+				models[model] = enableNew
+			}
 		}
 		enabled := enableNew
 		if exists {
@@ -243,16 +248,49 @@ func persistRouteControlState(path string, state routeControlState) error {
 
 func enabledModelCount(group GroupConfig, control groupControlState) int {
 	count := 0
+	seen := make(map[string]struct{}, len(group.Models)+len(control.Models))
 	for _, model := range group.Models {
-		if control.Models[model] {
+		seen[model] = struct{}{}
+		if modelIsPublished(control, model) {
+			count++
+		}
+	}
+	for model := range control.Models {
+		if _, ok := seen[model]; ok {
+			continue
+		}
+		if modelIsPublished(control, model) {
 			count++
 		}
 	}
 	return count
 }
 
+func disabledModelCount(group GroupConfig, control groupControlState) int {
+	count := 0
+	seen := make(map[string]struct{}, len(group.Models)+len(control.Models))
+	for _, model := range group.Models {
+		seen[model] = struct{}{}
+		if !modelIsPublished(control, model) {
+			count++
+		}
+	}
+	for model, enabled := range control.Models {
+		if _, ok := seen[model]; ok {
+			continue
+		}
+		if !enabled {
+			count++
+		}
+	}
+	return count
+}
+
+// groupIsActive means the group itself is open for refresh and inference.
+// Per-model publish switches only affect the public catalog.
 func groupIsActive(group GroupConfig, control groupControlState) bool {
-	return control.Enabled && enabledModelCount(group, control) > 0
+	_ = group
+	return control.Enabled
 }
 
 func (g *Gateway) snapshotRouteControlState() routeControlState {
@@ -289,19 +327,15 @@ func (g *Gateway) setGroupEnabled(cfg Config, groupID int, enabled bool) error {
 }
 
 func (g *Gateway) setModelEnabled(cfg Config, groupID int, model string, enabled bool) error {
-	group, ok := configuredGroupByID(cfg, groupID)
-	if !ok {
+	if _, ok := configuredGroupByID(cfg, groupID); !ok {
 		return fmt.Errorf("group %d is not configured", groupID)
 	}
-	configured := false
-	for _, candidate := range group.Models {
-		if candidate == model {
-			configured = true
-			break
-		}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return fmt.Errorf("model id is required")
 	}
-	if !configured {
-		return fmt.Errorf("model %q is not configured for group %d", model, groupID)
+	if len(model) > maxModelIDBytes {
+		return fmt.Errorf("model id must not exceed %d bytes", maxModelIDBytes)
 	}
 	return g.updateRouteControlState(func(next *routeControlState) error {
 		control := next.Groups[groupID]
@@ -358,8 +392,22 @@ func controlGroup(state routeControlState, groupID int) groupControlState {
 	return groupControlState{Models: map[string]bool{}}
 }
 
+// modelIsPublished reports whether a model should appear in the public catalog.
+// Missing publish flags default to true so newly discovered upstream models are accepted.
+func modelIsPublished(control groupControlState, model string) bool {
+	if !control.Enabled {
+		return false
+	}
+	enabled, known := control.Models[model]
+	if !known {
+		return true
+	}
+	return enabled
+}
+
+// modelIsEnabled keeps the historical name for publish checks.
 func modelIsEnabled(control groupControlState, model string) bool {
-	return control.Enabled && control.Models[model]
+	return modelIsPublished(control, model)
 }
 
 func activeGroupCount(cfg Config, state routeControlState) int {
@@ -373,12 +421,13 @@ func activeGroupCount(cfg Config, state routeControlState) int {
 }
 
 func publishedModelCount(group GroupConfig, control groupControlState, cached cachedGroupModels) int {
+	_ = group
 	if !control.Enabled {
 		return 0
 	}
 	count := 0
 	for _, model := range cached.Models {
-		if control.Models[model.ID] {
+		if modelIsPublished(control, model.ID) {
 			count++
 		}
 	}

@@ -20,9 +20,12 @@ import (
 )
 
 const (
-	gatewayName      = "sub2api-model-router"
-	maxModelIDBytes  = 512
-	maxSSEFrameBytes = 1 << 20
+	gatewayName       = "sub2api-model-router"
+	maxModelIDBytes   = 512
+	maxSSEFrameBytes  = 1 << 20
+	errorSourceHeader = "X-Gateway-Error-Source"
+	errorPhaseHeader  = "X-Gateway-Error-Phase"
+	errorCodeHeader   = "X-Gateway-Error-Code"
 )
 
 type Option func(*Gateway)
@@ -67,6 +70,7 @@ type Gateway struct {
 	configLoader func() (Config, error)
 	requests     *requestStore
 	handler      http.Handler
+	outputLimits *outputLimitCatalog
 }
 
 type modelCache struct {
@@ -142,6 +146,7 @@ func NewGateway(cfg Config, options ...Option) (*Gateway, error) {
 		client:           clientWithoutRedirects(nil),
 		logger:           slog.Default(),
 		requests:         newRequestStore(defaultRequestHistoryLimit),
+		outputLimits:     newOutputLimitCatalog(),
 	}
 	for _, option := range options {
 		option(g)
@@ -192,12 +197,14 @@ func (g *Gateway) routes() http.Handler {
 	mux.Handle("POST /admin/api/resolve", adminSecurityHeaders(http.HandlerFunc(g.handleAdminResolve)))
 	mux.Handle("POST /admin/api/refresh", adminSecurityHeaders(http.HandlerFunc(g.handleAdminRefresh)))
 	mux.Handle("POST /admin/api/client-config", adminSecurityHeaders(http.HandlerFunc(g.handleAdminClientConfig)))
+	mux.Handle("GET /admin/api/settings", adminSecurityHeaders(http.HandlerFunc(g.handleAdminSettings)))
+	mux.Handle("POST /admin/api/settings", adminSecurityHeaders(http.HandlerFunc(g.handleAdminSettingsUpdate)))
 	mux.Handle("POST /admin/api/groups/{id}/enabled", adminSecurityHeaders(http.HandlerFunc(g.handleAdminGroupEnabled)))
 	mux.Handle("POST /admin/api/models/enabled", adminSecurityHeaders(http.HandlerFunc(g.handleAdminModelEnabled)))
 	adminWeb := adminSecurityHeaders(adminWebHandler())
 	mux.Handle("GET /admin", adminWeb)
 	mux.Handle("GET /admin/", adminWeb)
-	return requestIDMiddleware(mux)
+	return requestIDMiddleware(g.httpDiagnosticsMiddleware(mux))
 }
 
 func (g *Gateway) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -258,7 +265,7 @@ func (g *Gateway) handleHealth(w http.ResponseWriter, _ *http.Request) {
 			Active:           active,
 			WhitelistSize:    len(group.Models),
 			EnabledModels:    enabledModels,
-			DisabledModels:   len(group.Models) - enabledModels,
+			DisabledModels:   disabledModelCount(group, groupControl),
 			DiscoveredModels: len(cached.Models),
 			CachedModels:     publishedModelCount(group, groupControl, cached),
 			Available:        active && state.Available,
@@ -302,7 +309,7 @@ func (g *Gateway) handleModels(w http.ResponseWriter, r *http.Request) {
 	models, cache, err := g.models(r.Context(), false)
 	if err != nil {
 		g.logger.Error("model_list_failed", "error", err)
-		writeError(w, http.StatusBadGateway, "upstream_error", "failed to refresh model list", "")
+		writeDiagnosticError(w, http.StatusBadGateway, "upstream_error", "model_catalog_unavailable", "failed to refresh model list", "", "upstream", "catalog")
 		return
 	}
 	if hasPartialModelFailure(cache.GroupStates) {
@@ -314,80 +321,76 @@ func (g *Gateway) handleModels(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gateway) handleProxy(w http.ResponseWriter, r *http.Request) {
+	requestStartedAt := time.Now()
 	cfg := g.snapshotConfig()
 	if !validBearer(r.Header.Get("Authorization"), cfg.RouterToken) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="gateway"`)
-		writeError(w, http.StatusUnauthorized, "authentication_error", "invalid gateway token", "")
+		g.rejectProxy(w, r, requestStartedAt, GroupConfig{}, "", requestBodySizeHint(r), http.StatusUnauthorized, "authentication_error", "invalid_gateway_token", "invalid gateway token", "")
 		return
 	}
-	requestStartedAt := time.Now()
 	body, err := readBody(r.Body, cfg.MaxBodyBytes)
+	requestBytes := int64(len(body))
 	if err != nil {
 		if errors.Is(err, errBodyTooLarge) {
-			writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request body is too large", "")
+			g.rejectProxy(w, r, requestStartedAt, GroupConfig{}, "", requestBytes, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_body_too_large", "request body is too large", "")
 			return
 		}
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "failed to read request body", "")
+		g.rejectProxy(w, r, requestStartedAt, GroupConfig{}, "", requestBytes, http.StatusBadRequest, "invalid_request_error", "request_body_read_failed", "failed to read request body", "")
 		return
 	}
 	model, err := parseModel(body)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error(), "model")
+		code, param := requestValidationDetails(err)
+		g.rejectProxy(w, r, requestStartedAt, GroupConfig{}, "", requestBytes, http.StatusBadRequest, "invalid_request_error", code, err.Error(), param)
 		return
 	}
-	noResponseMetrics := responseMetrics{TTFB: -1, TTFT: -1}
-	group, known := groupForModel(cfg, model)
+	_, cache, err := g.models(r.Context(), false)
+	if err != nil {
+		g.logger.Error("model_cache_unavailable", "model", model, "error", err)
+		g.rejectProxy(w, r, requestStartedAt, GroupConfig{}, model, requestBytes, http.StatusServiceUnavailable, "upstream_error", "catalog_unavailable", "model group is temporarily unavailable", "model")
+		return
+	}
+	controlState := g.snapshotRouteControlState()
+	group, known, disabledOwner := groupForModel(cfg, controlState, cache, model)
 	if !known {
-		g.recordRequest(r, GroupConfig{}, model, http.StatusNotFound, false, noResponseMetrics, time.Since(requestStartedAt), "model_not_configured")
-		writeError(w, http.StatusNotFound, "invalid_request_error", "model is not in the gateway whitelist", "model")
+		if disabledOwner.ID != 0 {
+			g.rejectProxy(w, r, requestStartedAt, disabledOwner, model, requestBytes, http.StatusServiceUnavailable, "group_disabled", "group_disabled", "model group is disabled by the gateway", "model")
+			return
+		}
+		g.rejectProxy(w, r, requestStartedAt, GroupConfig{}, model, requestBytes, http.StatusNotFound, "invalid_request_error", "model_not_configured", "model is not available from any enabled upstream group", "model")
 		return
 	}
 	control, controlKnown := g.routeControlForGroup(group.ID)
 	if !controlKnown || !control.Enabled {
-		g.recordRequest(r, group, model, http.StatusServiceUnavailable, false, noResponseMetrics, time.Since(requestStartedAt), "group_disabled")
-		writeError(w, http.StatusServiceUnavailable, "group_disabled", "model group is disabled by the gateway", "model")
-		return
-	}
-	if !control.Models[model] {
-		g.recordRequest(r, group, model, http.StatusServiceUnavailable, false, noResponseMetrics, time.Since(requestStartedAt), "model_disabled")
-		writeError(w, http.StatusServiceUnavailable, "model_disabled", "model is disabled by the gateway", "model")
+		g.rejectProxy(w, r, requestStartedAt, group, model, requestBytes, http.StatusServiceUnavailable, "group_disabled", "group_disabled", "model group is disabled by the gateway", "model")
 		return
 	}
 	if group.Key == "" {
-		g.recordRequest(r, group, model, http.StatusServiceUnavailable, false, noResponseMetrics, time.Since(requestStartedAt), "group_key_missing")
-		writeError(w, http.StatusServiceUnavailable, "upstream_error", "model group is not configured", "model")
+		g.rejectProxy(w, r, requestStartedAt, group, model, requestBytes, http.StatusServiceUnavailable, "upstream_error", "group_key_missing", "model group is not configured", "model")
 		return
 	}
-	body, err = prepareUpstreamBody(body, group.Platform, r.URL.Path)
+	prepared, err := prepareUpstreamBody(body, group.Platform, r.URL.Path, g.outputLimits)
 	if err != nil {
 		g.logger.Error("prepare_upstream_body_failed", "group_id", group.ID, "model", model, "error", err)
-		g.recordRequest(r, group, model, http.StatusBadRequest, false, noResponseMetrics, time.Since(requestStartedAt), "request_filter_failed")
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "failed to prepare request body", "")
+		g.rejectProxy(w, r, requestStartedAt, group, model, requestBytes, http.StatusBadRequest, "invalid_request_error", "request_filter_failed", "failed to prepare request body", "")
 		return
 	}
-	if _, _, err := g.models(r.Context(), false); err != nil {
-		g.logger.Error("model_cache_unavailable", "group_id", group.ID, "model", model, "error", err)
-		g.recordRequest(r, group, model, http.StatusServiceUnavailable, false, noResponseMetrics, time.Since(requestStartedAt), "catalog_unavailable")
-		writeError(w, http.StatusServiceUnavailable, "upstream_error", "model group is temporarily unavailable", "model")
-		return
-	}
+	body = prepared.Body
+	namespaceNames := prepared.NamespaceNames
 	if !g.groupModelAvailable(group.ID, model) {
-		g.recordRequest(r, group, model, http.StatusServiceUnavailable, false, noResponseMetrics, time.Since(requestStartedAt), "model_not_in_catalog")
-		writeError(w, http.StatusServiceUnavailable, "upstream_error", "model group is temporarily unavailable", "model")
+		g.rejectProxy(w, r, requestStartedAt, group, model, requestBytes, http.StatusServiceUnavailable, "upstream_error", "model_not_in_catalog", "model group is temporarily unavailable", "model")
 		return
 	}
 
 	target, err := buildUpstreamURL(cfg.UpstreamURL, r.URL)
 	if err != nil {
 		g.logger.Error("build_upstream_url_failed", "group_id", group.ID, "model", model, "error", err)
-		g.recordRequest(r, group, model, http.StatusBadGateway, false, noResponseMetrics, time.Since(requestStartedAt), "invalid_upstream_url")
-		writeError(w, http.StatusBadGateway, "upstream_error", "invalid upstream configuration", "")
+		g.rejectProxy(w, r, requestStartedAt, group, model, requestBytes, http.StatusBadGateway, "upstream_error", "invalid_upstream_url", "invalid upstream configuration", "")
 		return
 	}
 	upstreamRequest, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), bytes.NewReader(body))
 	if err != nil {
-		g.recordRequest(r, group, model, http.StatusInternalServerError, false, noResponseMetrics, time.Since(requestStartedAt), "build_upstream_request_failed")
-		writeError(w, http.StatusInternalServerError, "server_error", "failed to build upstream request", "")
+		g.rejectProxy(w, r, requestStartedAt, group, model, requestBytes, http.StatusInternalServerError, "server_error", "build_upstream_request_failed", "failed to build upstream request", "")
 		return
 	}
 	upstreamRequest.Host = target.Host
@@ -400,34 +403,49 @@ func (g *Gateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 	response, err := g.client.Do(upstreamRequest)
 	if err != nil {
 		status := http.StatusBadGateway
+		code := "upstream_connect_failed"
 		if errors.Is(err, context.DeadlineExceeded) {
 			status = http.StatusGatewayTimeout
+			code = "upstream_timeout"
 		}
 		g.logger.Error("upstream_request_failed",
+			"request_id", r.Header.Get("X-Request-ID"),
 			"path", r.URL.Path,
 			"group_id", group.ID,
 			"model", model,
+			"error_source", "transport",
+			"error_phase", "upstream_connect",
+			"error_code", code,
 			"duration_ms", time.Since(upstreamStartedAt).Milliseconds(),
 			"error", err,
 		)
-		g.recordRequest(r, group, model, status, false, noResponseMetrics, time.Since(requestStartedAt), "upstream_request_failed")
-		writeError(w, status, "upstream_error", "upstream request failed", "")
+		g.rejectProxy(w, r, requestStartedAt, group, model, requestBytes, status, "upstream_error", code, "upstream request failed", "")
 		return
 	}
 	defer response.Body.Close()
 
 	copyHeaders(w.Header(), response.Header)
+	w.Header().Set("X-Request-ID", r.Header.Get("X-Request-ID"))
+	errorCode := ""
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		errorCode = "upstream_http_" + strconv.Itoa(response.StatusCode)
+		setErrorDiagnostics(w, "upstream", "upstream_response", errorCode)
+	}
 	w.WriteHeader(response.StatusCode)
-	metrics, copied, copyErr := copyResponse(w, response.Body, isSSE(response.Header), requestStartedAt)
+	var metrics responseMetrics
+	var copied int64
+	var copyErr error
+	if len(namespaceNames) > 0 {
+		metrics, copied, copyErr = copyResponseWithNamespaceRestore(w, response.Body, isSSE(response.Header), requestStartedAt, namespaceNames)
+	} else {
+		metrics, copied, copyErr = copyResponse(w, response.Body, isSSE(response.Header), requestStartedAt)
+	}
 	total := time.Since(requestStartedAt)
 	terminalCancel := metrics.StreamCompleted && errors.Is(copyErr, context.Canceled)
-	errorCode := ""
 	if copyErr != nil && !terminalCancel {
 		errorCode = "response_copy_failed"
-	} else if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		errorCode = "upstream_http_" + strconv.Itoa(response.StatusCode)
 	}
-	g.recordRequest(r, group, model, response.StatusCode, isSSE(response.Header), metrics, total, errorCode)
+	g.recordRequest(r, group, model, requestBytes, response.StatusCode, isSSE(response.Header), metrics, total, errorCode)
 	logValues := []any{
 		"request_id", r.Header.Get("X-Request-ID"),
 		"path", r.URL.Path,
@@ -442,7 +460,12 @@ func (g *Gateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 		"total_ms", total.Milliseconds(),
 	}
 	if copyErr != nil && !terminalCancel {
-		logValues = append(logValues, "error", copyErr)
+		logValues = append(logValues,
+			"error_source", "transport",
+			"error_phase", "response_stream",
+			"error_code", "response_copy_failed",
+			"error", copyErr,
+		)
 		g.logger.Warn("upstream_response_copy_failed", logValues...)
 		return
 	}
@@ -452,11 +475,36 @@ func (g *Gateway) handleProxy(w http.ResponseWriter, r *http.Request) {
 	g.logger.Info("upstream_request_complete", logValues...)
 }
 
+func (g *Gateway) rejectProxy(
+	w http.ResponseWriter,
+	r *http.Request,
+	startedAt time.Time,
+	group GroupConfig,
+	model string,
+	requestBytes int64,
+	status int,
+	kind string,
+	code string,
+	message string,
+	param string,
+) {
+	source, phase := requestErrorLocation(code)
+	g.recordRequest(r, group, model, requestBytes, status, false, responseMetrics{TTFB: -1, TTFT: -1}, time.Since(startedAt), code)
+	writeDiagnosticError(w, status, kind, code, message, param, source, phase)
+}
+
+func requestBodySizeHint(r *http.Request) int64 {
+	if r != nil && r.ContentLength > 0 {
+		return r.ContentLength
+	}
+	return 0
+}
+
 func (g *Gateway) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	cfg := g.snapshotConfig()
 	if !validBearer(r.Header.Get("Authorization"), cfg.RouterToken) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="gateway-admin"`)
-		writeError(w, http.StatusUnauthorized, "authentication_error", "invalid admin token", "")
+		writeDiagnosticError(w, http.StatusUnauthorized, "authentication_error", "invalid_admin_token", "invalid admin token", "", "gateway", "authentication")
 		return
 	}
 	g.refreshAndWrite(w, r)
@@ -534,26 +582,17 @@ func (g *Gateway) authorizeClient(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	w.Header().Set("WWW-Authenticate", `Bearer realm="gateway"`)
-	writeError(w, http.StatusUnauthorized, "authentication_error", "invalid gateway token", "")
+	writeDiagnosticError(w, http.StatusUnauthorized, "authentication_error", "invalid_gateway_token", "invalid gateway token", "", "gateway", "authentication")
 	return false
 }
 
 func (g *Gateway) groupModelAvailable(groupID int, model string) bool {
-	control, ok := g.routeControlForGroup(groupID)
-	if !ok || !modelIsEnabled(control, model) {
-		return false
-	}
 	g.cacheMu.Lock()
 	defer g.cacheMu.Unlock()
 	if !g.cache.GroupStates[groupID].Available {
 		return false
 	}
-	for _, candidate := range g.cache.GroupModels[groupID].Models {
-		if candidate.ID == model {
-			return true
-		}
-	}
-	return false
+	return groupCacheHasModel(g.cache, groupID, model)
 }
 
 func (g *Gateway) models(ctx context.Context, force bool) ([]Model, modelCache, error) {
@@ -620,6 +659,14 @@ func (g *Gateway) fetchModels(
 			continue
 		}
 		states[group.ID] = modelGroupState{LastAttemptAt: now}
+		if group.Key == "" {
+			states[group.ID] = modelGroupState{
+				Error:         "group_key_missing",
+				LastAttemptAt: now,
+			}
+			delete(groups, group.ID)
+			continue
+		}
 		requests.Add(1)
 		go func(group GroupConfig) {
 			defer requests.Done()
@@ -668,7 +715,7 @@ func (g *Gateway) fetchModels(
 			continue
 		}
 		for _, model := range groups[group.ID].Models {
-			if !groupControl.Models[model.ID] {
+			if !modelIsPublished(groupControl, model.ID) {
 				continue
 			}
 			modelByID[model.ID] = model
@@ -716,14 +763,11 @@ func (g *Gateway) fetchGroupModels(ctx context.Context, cfg Config, group GroupC
 		return nil, fmt.Errorf("decode model list: %w", err)
 	}
 
-	allowed := make(map[string]struct{}, len(group.Models))
-	for _, model := range group.Models {
-		allowed[model] = struct{}{}
-	}
-	filtered := make([]Model, 0, len(group.Models))
-	seen := make(map[string]struct{}, len(group.Models))
+	filtered := make([]Model, 0, len(payload.Data))
+	seen := make(map[string]struct{}, len(payload.Data))
 	for _, model := range payload.Data {
-		if _, ok := allowed[model.ID]; !ok {
+		model.ID = strings.TrimSpace(model.ID)
+		if model.ID == "" {
 			continue
 		}
 		if _, duplicate := seen[model.ID]; duplicate {
@@ -763,24 +807,16 @@ func (g *Gateway) invalidateModelCache() {
 }
 
 func filterCachedGroupModels(groups map[int]cachedGroupModels, cfg Config) map[int]cachedGroupModels {
-	allowedByGroup := make(map[int]map[string]struct{}, len(cfg.Groups))
+	knownGroups := make(map[int]struct{}, len(cfg.Groups))
 	for _, group := range cfg.Groups {
-		allowed := make(map[string]struct{}, len(group.Models))
-		for _, model := range group.Models {
-			allowed[model] = struct{}{}
-		}
-		allowedByGroup[group.ID] = allowed
+		knownGroups[group.ID] = struct{}{}
 	}
 	filtered := make(map[int]cachedGroupModels, len(groups))
 	for id, cached := range groups {
-		allowed := allowedByGroup[id]
-		models := make([]Model, 0, len(cached.Models))
-		for _, model := range cached.Models {
-			if _, ok := allowed[model.ID]; ok {
-				models = append(models, model)
-			}
+		if _, ok := knownGroups[id]; !ok {
+			continue
 		}
-		cached.Models = models
+		cached.Models = append([]Model(nil), cached.Models...)
 		filtered[id] = cached
 	}
 	return filtered
@@ -795,27 +831,87 @@ func modelRefreshRetryDelay(cfg Config) time.Duration {
 	return delay
 }
 
-func groupForModel(cfg Config, model string) (GroupConfig, bool) {
-	for _, group := range cfg.Groups {
-		for _, allowed := range group.Models {
-			if model == allowed {
-				return group, true
-			}
+func groupCacheHasModel(cache modelCache, groupID int, model string) bool {
+	for _, candidate := range cache.GroupModels[groupID].Models {
+		if candidate.ID == model {
+			return true
 		}
 	}
-	return GroupConfig{}, false
+	return false
+}
+
+// groupForModel resolves inference ownership from the live upstream cache.
+// Static group.Models are only a preference when that group also discovered the model.
+// The third return value is a disabled group that owns the model when no enabled owner exists.
+func groupForModel(cfg Config, control routeControlState, cache modelCache, model string) (GroupConfig, bool, GroupConfig) {
+	var disabledOwner GroupConfig
+	// Prefer seed ownership among enabled groups that currently expose the model.
+	for _, group := range cfg.Groups {
+		seedOwned := false
+		for _, allowed := range group.Models {
+			if model == allowed {
+				seedOwned = true
+				break
+			}
+		}
+		if !seedOwned || !groupCacheHasModel(cache, group.ID, model) {
+			continue
+		}
+		if controlGroup(control, group.ID).Enabled {
+			return group, true, GroupConfig{}
+		}
+		if disabledOwner.ID == 0 {
+			disabledOwner = group
+		}
+	}
+	// Fall back to first discovered group in config order.
+	for _, group := range cfg.Groups {
+		if !groupCacheHasModel(cache, group.ID, model) {
+			continue
+		}
+		if controlGroup(control, group.ID).Enabled {
+			return group, true, GroupConfig{}
+		}
+		if disabledOwner.ID == 0 {
+			disabledOwner = group
+		}
+	}
+	return GroupConfig{}, false, disabledOwner
 }
 
 var errBodyTooLarge = errors.New("request body too large")
 
+type requestValidationError struct {
+	Code    string
+	Message string
+}
+
+func (e requestValidationError) Error() string {
+	return e.Message
+}
+
+func requestValidationDetails(err error) (code, param string) {
+	var validation requestValidationError
+	if errors.As(err, &validation) {
+		if strings.HasPrefix(validation.Code, "model_") {
+			return validation.Code, "model"
+		}
+		return validation.Code, ""
+	}
+	return "invalid_request_body", ""
+}
+
 func readBody(body io.Reader, limit int64) ([]byte, error) {
+	if limit == 0 {
+		return io.ReadAll(body)
+	}
 	limited := io.LimitReader(body, limit+1)
 	data, err := io.ReadAll(limited)
 	if err != nil {
-		return nil, err
+		return data, err
 	}
 	if int64(len(data)) > limit {
-		return nil, errBodyTooLarge
+		return data, errBodyTooLarge
 	}
 	return data, nil
 }
@@ -825,20 +921,20 @@ func parseModel(body []byte) (string, error) {
 		Model json.RawMessage `json:"model"`
 	}
 	if len(body) == 0 {
-		return "", errors.New("request body is empty")
+		return "", requestValidationError{Code: "request_body_empty", Message: "request body is empty"}
 	}
 	if err := json.Unmarshal(body, &request); err != nil {
-		return "", errors.New("request body must be valid JSON")
+		return "", requestValidationError{Code: "request_body_invalid_json", Message: "request body must be valid JSON"}
 	}
 	if len(request.Model) == 0 {
-		return "", errors.New("model is required")
+		return "", requestValidationError{Code: "model_missing", Message: "model is required"}
 	}
 	var model string
 	if err := json.Unmarshal(request.Model, &model); err != nil || strings.TrimSpace(model) == "" {
-		return "", errors.New("model must be a non-empty string")
+		return "", requestValidationError{Code: "model_invalid", Message: "model must be a non-empty string"}
 	}
 	if len(model) > maxModelIDBytes {
-		return "", fmt.Errorf("model must not exceed %d bytes", maxModelIDBytes)
+		return "", requestValidationError{Code: "model_too_long", Message: fmt.Sprintf("model must not exceed %d bytes", maxModelIDBytes)}
 	}
 	return model, nil
 }
@@ -892,7 +988,7 @@ func copyHeaders(destination, source http.Header) {
 	}
 	for name, values := range source {
 		canonical := http.CanonicalHeaderKey(name)
-		if canonical == "Authorization" || canonical == "Content-Length" {
+		if canonical == "Authorization" || canonical == "Content-Length" || canonical == "X-Request-Id" || canonical == errorSourceHeader || canonical == errorPhaseHeader || canonical == errorCodeHeader {
 			continue
 		}
 		if _, blocked := hopByHopHeaders[canonical]; blocked {
@@ -962,6 +1058,50 @@ type responseMetrics struct {
 	TTFB            time.Duration
 	TTFT            time.Duration
 	StreamCompleted bool
+}
+
+
+func copyResponseWithNamespaceRestore(w http.ResponseWriter, body io.Reader, flush bool, startedAt time.Time, names map[string]namespacedToolName) (responseMetrics, int64, error) {
+	metrics := responseMetrics{TTFB: -1, TTFT: -1}
+	payload, err := io.ReadAll(body)
+	if err != nil {
+		return metrics, 0, err
+	}
+	metrics.TTFB = time.Since(startedAt)
+	restored := payload
+	if flush {
+		if next, changed, restoreErr := restoreNamespaceSSE(payload, names); restoreErr != nil {
+			return metrics, 0, restoreErr
+		} else if changed {
+			restored = next
+		}
+		parser := sseParser{}
+		visibleText := parser.consume(restored)
+		visibleText = parser.finish() || visibleText
+		if visibleText {
+			metrics.TTFT = time.Since(startedAt)
+		}
+		metrics.StreamCompleted = parser.completed
+	} else {
+		if next, changed, restoreErr := restoreResponsesNamespacePayload(payload, names); restoreErr != nil {
+			return metrics, 0, restoreErr
+		} else if changed {
+			restored = next
+		}
+	}
+	written, writeErr := w.Write(restored)
+	if writeErr != nil {
+		return metrics, int64(written), writeErr
+	}
+	if written != len(restored) {
+		return metrics, int64(written), io.ErrShortWrite
+	}
+	if flush {
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+	}
+	return metrics, int64(written), nil
 }
 
 func copyResponse(w http.ResponseWriter, body io.Reader, flush bool, startedAt time.Time) (responseMetrics, int64, error) {
@@ -1172,14 +1312,38 @@ func validBearer(header, token string) bool {
 }
 
 func writeError(w http.ResponseWriter, status int, kind, message, param string) {
+	writeErrorWithCode(w, status, kind, "", message, param)
+}
+
+func writeDiagnosticError(w http.ResponseWriter, status int, kind, code, message, param, source, phase string) {
+	setErrorDiagnostics(w, source, phase, code)
+	writeErrorWithCode(w, status, kind, code, message, param)
+}
+
+func writeErrorWithCode(w http.ResponseWriter, status int, kind, code, message, param string) {
 	errorBody := map[string]any{
 		"type":    kind,
 		"message": message,
+	}
+	if code != "" {
+		errorBody["code"] = code
 	}
 	if param != "" {
 		errorBody["param"] = param
 	}
 	writeJSON(w, status, map[string]any{"error": errorBody})
+}
+
+func setErrorDiagnostics(w http.ResponseWriter, source, phase, code string) {
+	if source != "" {
+		w.Header().Set(errorSourceHeader, source)
+	}
+	if phase != "" {
+		w.Header().Set(errorPhaseHeader, phase)
+	}
+	if code != "" {
+		w.Header().Set(errorCodeHeader, code)
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
@@ -1198,6 +1362,93 @@ func requestIDMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("X-Request-ID", requestID)
 		next.ServeHTTP(w, r)
 	})
+}
+
+type diagnosticResponseWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *diagnosticResponseWriter) WriteHeader(status int) {
+	if w.status != 0 {
+		return
+	}
+	w.status = status
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *diagnosticResponseWriter) Write(data []byte) (int, error) {
+	if w.status == 0 {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(data)
+}
+
+func (w *diagnosticResponseWriter) Flush() {
+	if w.status == 0 {
+		w.WriteHeader(http.StatusOK)
+	}
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (w *diagnosticResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (g *Gateway) httpDiagnosticsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		startedAt := time.Now()
+		tracked := &diagnosticResponseWriter{ResponseWriter: w}
+		next.ServeHTTP(tracked, r)
+		status := tracked.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		if status < http.StatusMultipleChoices {
+			return
+		}
+		source := w.Header().Get(errorSourceHeader)
+		phase := w.Header().Get(errorPhaseHeader)
+		code := w.Header().Get(errorCodeHeader)
+		if source == "" {
+			source = "gateway"
+		}
+		if phase == "" {
+			phase = gatewayErrorPhase(r.URL.Path)
+		}
+		if code == "" {
+			code = fmt.Sprintf("gateway_http_%d", status)
+		}
+		message := "gateway_http_error"
+		if status < http.StatusBadRequest {
+			message = "gateway_http_redirect"
+		}
+		g.logger.Warn(message,
+			"request_id", r.Header.Get("X-Request-ID"),
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", status,
+			"error_source", source,
+			"error_phase", phase,
+			"error_code", code,
+			"total_ms", time.Since(startedAt).Milliseconds(),
+		)
+	})
+}
+
+func gatewayErrorPhase(path string) string {
+	switch {
+	case path == "/v1/models":
+		return "catalog"
+	case path == "/v1/responses" || path == "/v1/chat/completions":
+		return "proxy"
+	case strings.HasPrefix(path, "/admin"):
+		return "admin"
+	default:
+		return "routing"
+	}
 }
 
 var requestIDCounter atomic.Uint64

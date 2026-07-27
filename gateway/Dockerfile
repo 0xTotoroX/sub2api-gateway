@@ -30,9 +30,7 @@ COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 EXPOSE 4000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-	CMD response="$(wget -q -O - http://127.0.0.1:4000/health)" \
-		&& printf '%s' "$response" | grep -q '"ready":true' \
-		|| exit 1
+		CMD wget -q -O /dev/null http://127.0.0.1:4000/health || exit 1
 
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["/usr/local/bin/gateway"]

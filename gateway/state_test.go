@@ -97,7 +97,6 @@ func TestLoadRouteControlStateRejectsInvalidFiles(t *testing.T) {
 		{name: "unsupported version", content: `{"version":2,"groups":{}}`, want: "unsupported gateway state version"},
 		{name: "invalid group id", content: `{"version":1,"groups":{"012":{"enabled":true,"models":{}}}}`, want: "invalid group id"},
 		{name: "unknown group", content: `{"version":1,"groups":{"99":{"enabled":true,"models":{}}}}`, want: "unknown group id"},
-		{name: "unknown model", content: `{"version":1,"groups":{"12":{"enabled":true,"models":{"gpt-unknown":true}}}}`, want: "unknown model"},
 		{name: "empty model", content: `{"version":1,"groups":{"12":{"enabled":true,"models":{"":true}}}}`, want: "empty model id"},
 	}
 	for _, test := range tests {
@@ -178,10 +177,18 @@ func TestDisabledGroupSkipsRefreshAndRetainsLastCatalog(t *testing.T) {
 	}
 }
 
-func TestDisabledRoutesAreNotPublishedOrProxyable(t *testing.T) {
+func TestDisabledRoutesAreNotPublishedButModelStillProxyable(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
-			_, _ = io.WriteString(w, `{"data":[{"id":"gpt-test"},{"id":"deepseek-test"}]}`)
+			key := r.Header.Get("Authorization")
+			switch key {
+			case "Bearer gpt-secret":
+				_, _ = io.WriteString(w, `{"data":[{"id":"gpt-test"},{"id":"gpt-extra"}]}`)
+			case "Bearer deepseek-secret":
+				_, _ = io.WriteString(w, `{"data":[{"id":"deepseek-test"}]}`)
+			default:
+				http.Error(w, "bad key", http.StatusUnauthorized)
+			}
 			return
 		}
 		_, _ = io.WriteString(w, `{"ok":true}`)
@@ -199,6 +206,9 @@ func TestDisabledRoutesAreNotPublishedOrProxyable(t *testing.T) {
 	if err := gateway.setModelEnabled(cfg, 12, "gpt-test", false); err != nil {
 		t.Fatal(err)
 	}
+	if err := gateway.setModelEnabled(cfg, 12, "gpt-extra", false); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := gateway.models(t.Context(), true); err != nil {
 		t.Fatal(err)
 	}
@@ -211,18 +221,31 @@ func TestDisabledRoutesAreNotPublishedOrProxyable(t *testing.T) {
 		t.Fatalf("models status=%d body=%s", modelsRecorder.Code, modelsRecorder.Body.String())
 	}
 
-	assertDisabled := func(model, code string) {
-		t.Helper()
-		request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"`+model+`"}`))
-		request.Header.Set("Authorization", "Bearer router-secret")
-		recorder := httptest.NewRecorder()
-		gateway.Handler().ServeHTTP(recorder, request)
-		if recorder.Code != http.StatusServiceUnavailable || !strings.Contains(recorder.Body.String(), `"type":"`+code+`"`) {
-			t.Fatalf("model=%s status=%d body=%s", model, recorder.Code, recorder.Body.String())
-		}
+	// Group disable still blocks inference.
+	deepseekRequest := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"deepseek-test"}`))
+	deepseekRequest.Header.Set("Authorization", "Bearer router-secret")
+	deepseekRecorder := httptest.NewRecorder()
+	gateway.Handler().ServeHTTP(deepseekRecorder, deepseekRequest)
+	if deepseekRecorder.Code != http.StatusServiceUnavailable || !strings.Contains(deepseekRecorder.Body.String(), `"type":"group_disabled"`) {
+		t.Fatalf("deepseek status=%d body=%s", deepseekRecorder.Code, deepseekRecorder.Body.String())
 	}
-	assertDisabled("deepseek-test", "group_disabled")
-	assertDisabled("gpt-test", "model_disabled")
+
+	// Model publish switch only hides from catalog; direct inference remains open.
+	gptRequest := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-test"}`))
+	gptRequest.Header.Set("Authorization", "Bearer router-secret")
+	gptRecorder := httptest.NewRecorder()
+	gateway.Handler().ServeHTTP(gptRecorder, gptRequest)
+	if gptRecorder.Code != http.StatusOK {
+		t.Fatalf("unpublished model proxy status=%d body=%s", gptRecorder.Code, gptRecorder.Body.String())
+	}
+
+	extraRequest := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-extra"}`))
+	extraRequest.Header.Set("Authorization", "Bearer router-secret")
+	extraRecorder := httptest.NewRecorder()
+	gateway.Handler().ServeHTTP(extraRecorder, extraRequest)
+	if extraRecorder.Code != http.StatusOK {
+		t.Fatalf("discovered unpublished model proxy status=%d body=%s", extraRecorder.Code, extraRecorder.Body.String())
+	}
 
 	healthRequest := httptest.NewRequest(http.MethodGet, "/health", nil)
 	healthRecorder := httptest.NewRecorder()
@@ -234,7 +257,7 @@ func TestDisabledRoutesAreNotPublishedOrProxyable(t *testing.T) {
 	if err := json.Unmarshal(healthRecorder.Body.Bytes(), &health); err != nil {
 		t.Fatal(err)
 	}
-	if health.Status != "idle" || health.Ready {
+	if health.Ready || health.Status == "idle" || health.Status == "ok" {
 		t.Fatalf("health = %#v body=%s", health, healthRecorder.Body.String())
 	}
 }
