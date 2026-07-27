@@ -13,16 +13,20 @@ services:
     environment:
       GATEWAY_CONFIG: "/app/router.json"
       GATEWAY_LISTEN_ADDR: ":4000"
-      GATEWAY_UPSTREAM_URL: "http://sub2api:8080"
+      GATEWAY_UPSTREAM_URL: "${SUB2API_URL:-http://sub2api:8080}"
       GATEWAY_STATE_PATH: "/var/lib/sub2api-router/group-state.json"
+      GATEWAY_SETTINGS_PATH: "/var/lib/sub2api-router/settings.json"
       GATEWAY_ROUTER_TOKEN: "${ROUTER_TOKEN:?Set ROUTER_TOKEN in deploy/.env}"
-      SUB2API_KEY_GPT: "${SUB2API_KEY_GPT:?Set SUB2API_KEY_GPT in deploy/.env}"
-      SUB2API_KEY_CLAUDE: "${SUB2API_KEY_CLAUDE:?Set SUB2API_KEY_CLAUDE in deploy/.env}"
-      SUB2API_KEY_GROK: "${SUB2API_KEY_GROK:?Set SUB2API_KEY_GROK in deploy/.env}"
-      SUB2API_KEY_DEEPSEEK: "${SUB2API_KEY_DEEPSEEK:?Set SUB2API_KEY_DEEPSEEK in deploy/.env}"
-      SUB2API_KEY_GEMINI: "${SUB2API_KEY_GEMINI:?Set SUB2API_KEY_GEMINI in deploy/.env}"
+      GATEWAY_MODEL_PRICING_PATH: "/app/model-pricing/model_pricing.json"
+      SUB2API_KEY_GPT: "${SUB2API_KEY_GPT:-}"
+      SUB2API_KEY_CLAUDE: "${SUB2API_KEY_CLAUDE:-}"
+      SUB2API_KEY_GROK: "${SUB2API_KEY_GROK:-}"
+      SUB2API_KEY_DEEPSEEK: "${SUB2API_KEY_DEEPSEEK:-}"
+      SUB2API_KEY_GEMINI: "${SUB2API_KEY_GEMINI:-}"
     volumes:
       - router-state:/var/lib/sub2api-router
+      # 只读挂载 Sub2API 自动同步的模型目录，用于补齐 Anthropic 必填的输出上限。
+      - ${SUB2API_DATA_DIR:-/Users/Totoro/Docker/sub2api/data}:/app/model-pricing:ro
     networks:
       - sub2api
 
@@ -34,4 +38,4 @@ volumes:
 networks:
   sub2api:
     external: true
-    name: sub2api_sub2api-network
+    name: ${SUB2API_NETWORK:-sub2api_sub2api-network}

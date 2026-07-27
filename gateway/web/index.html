@@ -4,285 +4,425 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light dark">
-    <meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)">
-    <meta name="theme-color" content="#09090b" media="(prefers-color-scheme: dark)">
-    <title>Sub2API Model Router</title>
+    <meta name="theme-color" content="#f7f9f9" media="(prefers-color-scheme: light)">
+    <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+    <title>Sub2API Model Bridge</title>
+    <link rel="icon" href="/admin/icon.svg" type="image/svg+xml">
     <link rel="stylesheet" href="/admin/styles.css">
+    <script src="/admin/icons.js" defer></script>
     <script src="/admin/app.js" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#main-content">跳到主要内容</a>
 
-    <header class="app-header">
-      <div class="header-inner">
-        <div class="brand-block">
-          <div class="brand-mark" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M12 2v20"></path>
-              <path d="m17 5-5-3-5 3"></path>
-              <path d="m17 19-5 3-5-3"></path>
-              <path d="M2 12h20"></path>
-              <path d="m5 7-3 5 3 5"></path>
-              <path d="m19 7 3 5-3 5"></path>
-            </svg>
+    <div class="app-layout">
+      <aside class="app-sidebar" aria-label="控制台导航">
+        <div class="sidebar-brand">
+          <img class="brand-mark" src="/admin/icon.svg" alt="">
+          <div class="brand-copy">
+            <span class="brand-eyebrow">SUB2API</span>
+            <strong>Model Bridge</strong>
           </div>
-          <div>
-            <span class="brand-eyebrow">SUB2API MODEL ROUTER</span>
-            <div class="brand-title-row">
-              <h1>路由控制台</h1>
-              <span class="local-pill">LOCAL</span>
-            </div>
-            <p id="headerMeta" class="header-meta">正在连接 Gateway</p>
-          </div>
+          <span class="local-pill">LOCAL</span>
         </div>
 
-        <nav class="header-actions" aria-label="控制台操作">
-          <a id="monitorLink" class="button button-secondary" target="_blank" rel="noopener noreferrer" aria-label="打开 Channel Monitor" title="打开 Channel Monitor" hidden>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 3h6v6"></path><path d="M10 14 21 3"></path><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path></svg>
+        <nav class="section-nav" aria-label="页面分区">
+          <a href="#overview" data-section-link aria-current="location">
+            <span data-lucide="layout-dashboard"></span>
+            <span>运行总览</span>
+          </a>
+          <a href="#models" data-section-link>
+            <span data-lucide="boxes"></span>
+            <span>模型目录</span>
+          </a>
+          <a href="#groups" data-section-link>
+            <span data-lucide="waypoints"></span>
+            <span>上游通路</span>
+          </a>
+          <a href="#requests" data-section-link>
+            <span data-lucide="chart-no-axes-column-increasing"></span>
+            <span>请求监控</span>
+          </a>
+          <a id="clientSetupNav" href="#client-setup" data-section-link>
+            <span data-lucide="plug"></span>
+            <span>CC Switch 配置</span>
+          </a>
+          <a id="settingsNav" href="#settings" data-section-link>
+            <span data-lucide="server"></span>
+            <span>Sub2API 配置</span>
+          </a>
+        </nav>
+
+        <div class="sidebar-footer">
+          <a id="monitorLink" class="sidebar-utility" target="_blank" rel="noopener noreferrer" aria-label="在新窗口打开 Sub2API Channel Monitor" title="打开 Channel Monitor" hidden>
+            <span data-lucide="external-link"></span>
             <span>Channel Monitor</span>
           </a>
-          <button id="refreshButton" class="button button-primary" type="button" aria-label="刷新模型目录" title="刷新模型目录">
-            <svg class="refresh-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6v5h-5"></path><path d="M4 18v-5h5"></path><path d="M18.49 9A7 7 0 0 0 6.4 6.4L4 9"></path><path d="M5.51 15A7 7 0 0 0 17.6 17.6L20 15"></path></svg>
-            <span>刷新目录</span>
-          </button>
-        </nav>
-      </div>
-    </header>
-
-    <div id="connectionBanner" class="connection-banner" role="status" hidden>
-      <div class="banner-content">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="M12 8v4"></path><path d="M12 16h.01"></path></svg>
-        <span id="connectionMessage">状态更新失败，当前显示上次数据。</span>
-      </div>
-      <button id="retryButton" class="button button-quiet" type="button" aria-label="重试状态更新" title="重试状态更新">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6v5h-5"></path><path d="M4 18v-5h5"></path><path d="M18.49 9A7 7 0 0 0 6.4 6.4L4 9"></path><path d="M5.51 15A7 7 0 0 0 17.6 17.6L20 15"></path></svg>
-        <span>重试</span>
-      </button>
-    </div>
-
-    <main id="main-content" class="main-shell" tabindex="-1">
-      <section class="section" aria-labelledby="overviewHeading">
-        <div class="section-heading overview-heading">
-          <div>
-            <h2 id="overviewHeading">运行概览</h2>
-            <p id="overviewTimestamp" class="section-meta">等待首次状态更新</p>
-          </div>
-          <div id="liveIndicator" class="live-indicator">
-            <span class="live-dot" aria-hidden="true"></span>
-            <span>15 秒自动更新</span>
-          </div>
+          <p>本机管理界面 · :4000</p>
         </div>
+      </aside>
 
-        <div id="summaryStrip" class="summary-strip">
-          <div class="summary-item is-loading"><span class="skeleton skeleton-label"></span><span class="skeleton skeleton-value"></span></div>
-          <div class="summary-item is-loading"><span class="skeleton skeleton-label"></span><span class="skeleton skeleton-value"></span></div>
-          <div class="summary-item is-loading"><span class="skeleton skeleton-label"></span><span class="skeleton skeleton-value"></span></div>
-          <div class="summary-item is-loading"><span class="skeleton skeleton-label"></span><span class="skeleton skeleton-value"></span></div>
-        </div>
-      </section>
-
-      <section class="section" aria-labelledby="clientConfigHeading">
-        <div class="section-heading">
-          <div>
-            <h2 id="clientConfigHeading">CC Switch 接入</h2>
-            <p class="section-meta">CC Switch 只连接 Gateway；这里的 API Key 不是任一 Sub2API Group Key</p>
-          </div>
-        </div>
-
-        <div id="clientConfigPanel" class="client-config-panel" aria-busy="true">
-          <div class="client-config-grid">
-            <label class="config-field">
-              <span>Provider</span>
-              <input id="providerName" type="text" value="正在加载" readonly>
-            </label>
-            <label class="config-field config-field-wide">
-              <span>Base URL</span>
-              <div class="config-input-actions">
-                <input id="clientBaseURL" type="text" value="正在加载" readonly spellcheck="false">
-                <button id="copyBaseURLButton" class="button button-secondary button-compact" type="button" disabled>复制</button>
-              </div>
-            </label>
-            <label class="config-field config-field-wide">
-              <span>API Key · Router Token</span>
-              <div class="config-input-actions config-token-actions">
-                <input id="clientAPIKey" type="password" value="" readonly autocomplete="off" spellcheck="false" aria-describedby="clientTokenHint">
-                <button id="toggleTokenButton" class="button button-secondary button-compact" type="button" aria-pressed="false" disabled>显示</button>
-                <button id="copyAPIKeyButton" class="button button-secondary button-compact" type="button" disabled>复制</button>
-              </div>
-              <small id="clientTokenHint">仅从本机同源管理接口读取，默认遮罩且响应禁止缓存。</small>
-            </label>
-            <label class="config-field">
-              <span>默认模型</span>
-              <input id="clientDefaultModel" type="text" value="正在加载" readonly>
-            </label>
-            <label class="config-field">
-              <span>wire_api</span>
-              <input id="clientWireAPI" type="text" value="正在加载" readonly>
-            </label>
-            <label class="config-field">
-              <span>supports_websockets</span>
-              <input id="clientWebSockets" type="text" value="正在加载" readonly>
-            </label>
-          </div>
-
-          <div class="client-config-footer">
-            <p id="clientConfigStatus" class="client-config-status" role="status">正在读取 Gateway 客户端配置</p>
-            <div class="client-config-buttons">
-              <button id="copyFullConfigButton" class="button button-secondary" type="button" disabled>复制完整配置</button>
-              <button id="importCCSwitchButton" class="button button-primary" type="button" disabled>导入为新 Provider</button>
+      <div class="app-workspace">
+        <header class="app-header app-topbar">
+          <div class="topbar-copy">
+            <div class="topbar-title-row">
+              <h1>桥接控制台</h1>
+              <span class="local-pill mobile-local-pill">LOCAL</span>
             </div>
+            <p id="headerMeta" class="header-meta">正在连接 Model Bridge</p>
           </div>
-          <p class="client-config-note">导入会在 CC Switch 中新增一个未启用的 Codex Provider，不覆盖同名 Provider，也不携带完整 modelCatalog；确认后再手动切换。</p>
-        </div>
-      </section>
 
-      <section class="section" aria-labelledby="groupsHeading">
-        <div class="section-heading">
-          <div>
-            <h2 id="groupsHeading">Group 通路</h2>
-            <p id="groupsMeta" class="section-meta">密钥、目录与最近请求状态</p>
-          </div>
-        </div>
-        <div class="group-config-note" role="note">
-          <strong>配置来源：</strong>
-          开关控制 Gateway 向下游发布的目录。关闭 Group 后不再请求其上游目录，也不参与健康判定；关闭具体模型后，模型仍保留在管理页，但不会出现在 <code>/v1/models</code>。修改后需在 CC Switch 再次执行 <strong>Fetch Models → 保存</strong>，才能清理旧目录。静态 Group 与白名单仍来自 <code>router.json</code>，刷新不会自动发现 Sub2API 新 Group；<code>#数字</code> 是 Sub2API Group ID。当前版本只连接一个 Sub2API 上游。
-        </div>
-        <div id="groupGrid" class="group-grid">
-          <div class="group-card skeleton-card" aria-hidden="true"></div>
-          <div class="group-card skeleton-card" aria-hidden="true"></div>
-          <div class="group-card skeleton-card" aria-hidden="true"></div>
-          <div class="group-card skeleton-card" aria-hidden="true"></div>
-        </div>
-      </section>
-
-      <section class="section" aria-labelledby="routesHeading">
-        <div class="section-heading table-section-heading">
-          <div>
-            <h2 id="routesHeading">模型路由</h2>
-            <p id="routeCount" class="section-meta">等待路由数据</p>
-          </div>
-          <div class="filter-bar" role="search">
-            <label class="search-field">
-              <span class="sr-only">搜索模型</span>
-              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><path d="m21 21-4.3-4.3"></path></svg>
-              <input id="routeSearch" type="search" placeholder="搜索模型或平台" autocomplete="off">
-            </label>
-            <label class="select-field">
-              <span class="sr-only">筛选 Group</span>
-              <select id="groupFilter" aria-label="筛选 Group">
-                <option value="all">全部 Group</option>
+          <nav class="header-actions" aria-label="显示与目录操作">
+            <div id="themeControl" class="theme-control" role="group" aria-label="界面主题">
+              <select id="themeSelect" class="sr-only" tabindex="-1" aria-hidden="true">
+                <option value="auto">跟随系统</option>
+                <option value="light">浅色</option>
+                <option value="dark">深色</option>
               </select>
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
-            </label>
-            <label class="select-field">
-              <span class="sr-only">筛选路由状态</span>
-              <select id="routeStatusFilter" aria-label="筛选路由状态">
-                <option value="all">全部状态</option>
-                <option value="routable">实测可用</option>
-                <option value="attention">待实测 / 待检查</option>
-                <option value="hidden">已隐藏</option>
-                <option value="blocked">不可路由</option>
-              </select>
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
-            </label>
-          </div>
-        </div>
-
-        <div class="table-frame">
-          <table class="data-table responsive-table">
-            <thead>
-              <tr>
-                <th scope="col">模型</th>
-                <th scope="col">目标 Group</th>
-                <th scope="col">平台</th>
-                <th scope="col">发布</th>
-                <th scope="col">目录</th>
-                <th scope="col">可用性</th>
-                <th scope="col">最近请求</th>
-              </tr>
-            </thead>
-            <tbody id="routesBody">
-              <tr class="loading-row"><td colspan="7"><span class="spinner" aria-hidden="true"></span>正在加载模型路由</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      <section class="section preview-section" aria-labelledby="previewHeading">
-        <div class="section-heading">
-          <div>
-            <h2 id="previewHeading">路由预览</h2>
-            <p class="section-meta">解析模型的最终 Group 与请求处理</p>
-          </div>
-        </div>
-
-        <div class="preview-layout">
-          <form id="resolveForm" class="resolve-form">
-            <label class="field-label" for="modelInput">模型</label>
-            <div class="input-with-icon">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17 10 11"></path><path d="m14 7 3-3 3 3-3 3"></path><path d="M14 17h6"></path><path d="M4 7h6"></path></svg>
-              <input id="modelInput" name="model" type="text" list="routeModels" placeholder="例如 gpt-5.6-sol" autocomplete="off" required>
-              <datalist id="routeModels"></datalist>
+              <button class="theme-option" type="button" data-theme-option="auto" aria-label="主题跟随系统" aria-pressed="false" title="跟随系统">
+                <span data-lucide="monitor"></span>
+              </button>
+              <button class="theme-option" type="button" data-theme-option="light" aria-label="使用浅色主题" aria-pressed="false" title="浅色主题">
+                <span data-lucide="sun"></span>
+              </button>
+              <button class="theme-option" type="button" data-theme-option="dark" aria-label="使用深色主题" aria-pressed="false" title="深色主题">
+                <span data-lucide="moon"></span>
+              </button>
             </div>
-
-            <fieldset class="endpoint-fieldset">
-              <legend class="field-label">端点</legend>
-              <div class="segmented-control">
-                <label>
-                  <input type="radio" name="endpoint" value="/v1/responses" checked>
-                  <span>Responses</span>
-                </label>
-                <label>
-                  <input type="radio" name="endpoint" value="/v1/chat/completions">
-                  <span>Chat Completions</span>
-                </label>
-              </div>
-            </fieldset>
-
-            <button id="resolveButton" class="button button-primary resolve-button" type="submit">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17 10 11"></path><path d="m14 7 3-3 3 3-3 3"></path><path d="M14 17h6"></path><path d="M4 7h6"></path></svg>
-              <span>解析路由</span>
+            <span class="toolbar-divider" aria-hidden="true"></span>
+            <button id="refreshButton" class="toolbar-action refresh-button" type="button" aria-label="刷新模型目录" title="刷新模型目录">
+              <span data-lucide="refresh-cw" class="refresh-icon"></span>
+              <span class="button-label sr-only">刷新模型目录</span>
             </button>
-          </form>
+          </nav>
+        </header>
 
-          <div id="resolveResult" class="resolve-result" aria-live="polite">
-            <div class="empty-state compact-empty">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M9 12h6"></path><path d="m12 9 3 3-3 3"></path></svg>
-              <p>等待解析</p>
+        <div id="connectionBanner" class="connection-banner" role="status" hidden>
+          <div class="banner-content">
+            <span data-lucide="triangle-alert"></span>
+            <span id="connectionMessage">状态更新失败，当前显示上次数据。</span>
+          </div>
+          <button id="retryButton" class="button button-quiet" type="button" aria-label="重试状态更新" title="重试状态更新">
+            <span data-lucide="refresh-cw"></span>
+            <span>重试</span>
+          </button>
+        </div>
+
+        <main id="main-content" class="main-shell content-stack" tabindex="-1">
+          <section id="overview" class="section overview-section" aria-labelledby="overviewHeading">
+            <div class="section-heading overview-heading">
+              <div>
+                <p class="section-kicker">OVERVIEW</p>
+                <h2 id="overviewHeading">运行总览</h2>
+                <p id="overviewTimestamp" class="section-meta">等待首次状态更新</p>
+              </div>
+              <div id="liveIndicator" class="live-indicator" role="status">
+                <span class="live-dot" aria-hidden="true"></span>
+                <span>15 秒自动更新</span>
+              </div>
             </div>
-          </div>
-        </div>
-      </section>
 
-      <section class="section requests-section" aria-labelledby="requestsHeading">
-        <div class="section-heading">
-          <div>
-            <h2 id="requestsHeading">最近请求</h2>
-            <p id="requestsMeta" class="section-meta">最多显示 100 条内存记录</p>
-          </div>
-        </div>
+            <div class="overview-console">
+              <article class="topology-panel" aria-labelledby="topologyHeading">
+                <div class="topology-panel-heading">
+                  <div>
+                    <p class="topology-kicker"><span data-lucide="network"></span>目录流向</p>
+                    <h3 id="topologyHeading">Sub2API 接入，CC Switch 使用</h3>
+                  </div>
+                  <p>Sub2API → Bridge → CC Switch</p>
+                </div>
+                <div id="routeTopology" class="route-topology is-loading" aria-label="Sub2API Group 汇入 Model Bridge 并发布到 CC Switch 的目录桥接图" aria-live="polite">
+                  <div class="topology-loading"><span class="spinner" aria-hidden="true"></span>正在构建桥接图</div>
+                </div>
+              </article>
 
-        <div class="table-frame">
-          <table class="data-table responsive-table requests-table">
-            <thead>
-              <tr>
-                <th scope="col">时间 / 请求</th>
-                <th scope="col">端点 / 模型</th>
-                <th scope="col">Group</th>
-                <th scope="col">状态</th>
-                <th scope="col">流式</th>
-                <th scope="col">TTFB</th>
-                <th scope="col">TTFT</th>
-                <th scope="col">总耗时</th>
-              </tr>
-            </thead>
-            <tbody id="requestsBody">
-              <tr class="loading-row"><td colspan="8"><span class="spinner" aria-hidden="true"></span>正在加载请求记录</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
-    </main>
+              <div id="summaryStrip" class="summary-strip" aria-label="Model Bridge 运行指标">
+                <div class="summary-item is-loading"><span class="skeleton skeleton-label"></span><span class="skeleton skeleton-value"></span></div>
+                <div class="summary-item is-loading"><span class="skeleton skeleton-label"></span><span class="skeleton skeleton-value"></span></div>
+                <div class="summary-item is-loading"><span class="skeleton skeleton-label"></span><span class="skeleton skeleton-value"></span></div>
+                <div class="summary-item is-loading"><span class="skeleton skeleton-label"></span><span class="skeleton skeleton-value"></span></div>
+                <div class="summary-item summary-chart-item is-loading"><span class="skeleton skeleton-label"></span><span class="skeleton skeleton-chart"></span></div>
+              </div>
+            </div>
+          </section>
+
+          <section id="settings" class="section settings-section" aria-labelledby="settingsHeading">
+            <div class="section-heading">
+              <div>
+                <p class="section-kicker">UPSTREAM</p>
+                <h2 id="settingsHeading">Sub2API 配置</h2>
+                <p class="section-meta">设置 Model Bridge 要连接的实例，以及每条静态 Group 通路的访问密钥。</p>
+              </div>
+              <span id="settingsPersistedBadge" class="status-badge tone-neutral">正在读取</span>
+            </div>
+
+            <form id="settingsForm" class="settings-form" autocomplete="off">
+              <div class="settings-upstream">
+                <div class="settings-field-copy">
+                  <label for="settingsUpstreamURL">Sub2API Base URL</label>
+                  <p>填写 Model Bridge 容器能够访问的完整地址，包含协议和端口。</p>
+                </div>
+                <div class="settings-input-block">
+                  <input id="settingsUpstreamURL" name="upstream_url" type="url" inputmode="url" placeholder="http://sub2api:8080" autocomplete="off" spellcheck="false" required>
+                  <p id="settingsUpstreamHint" class="field-hint">同一 Docker 网络使用 <code>http://sub2api:8080</code>；宿主端口使用 <code>http://host.docker.internal:8080</code>。</p>
+                </div>
+              </div>
+
+              <div class="settings-groups-heading">
+                <div>
+                  <h3>Group API keys</h3>
+                  <p>密钥只写入 Model Bridge 的持久化设置；已保存的值不会回显到页面。</p>
+                </div>
+                <span>留空保持原值</span>
+              </div>
+
+              <div id="settingsGroups" class="settings-groups" aria-live="polite">
+                <div class="settings-group-row is-loading" aria-hidden="true"></div>
+                <div class="settings-group-row is-loading" aria-hidden="true"></div>
+                <div class="settings-group-row is-loading" aria-hidden="true"></div>
+              </div>
+
+              <div class="settings-policy-note" role="note">
+                <span data-lucide="info"></span>
+                <p><strong>Group 不会自动发现。</strong>Group ID、平台和精确模型白名单来自 <code>router.json</code>；刷新目录只检查这些既有通路。</p>
+              </div>
+
+              <div class="settings-footer">
+                <p id="settingsStatus" class="settings-status" role="status">正在读取上游设置</p>
+                <button id="saveSettingsButton" class="button button-primary" type="submit" disabled>
+                  <span data-lucide="save"></span>
+                  <span>保存并刷新目录</span>
+                </button>
+              </div>
+            </form>
+          </section>
+
+          <section id="groups" class="section" aria-labelledby="groupsHeading">
+            <div class="section-heading">
+              <div>
+                <p class="section-kicker">SOURCES</p>
+                <h2 id="groupsHeading">上游通路</h2>
+                <p id="groupsMeta" class="section-meta">正在读取通路状态</p>
+              </div>
+              <p class="section-aside">已停用通路不参与健康判定</p>
+            </div>
+
+            <div id="groupGrid" class="group-grid" aria-label="Sub2API 上游通路列表">
+              <div class="group-card skeleton-card" aria-hidden="true"></div>
+              <div class="group-card skeleton-card" aria-hidden="true"></div>
+              <div class="group-card skeleton-card" aria-hidden="true"></div>
+            </div>
+          </section>
+
+          <section id="models" class="section routes-section" aria-labelledby="routesHeading">
+            <div class="section-heading routes-heading">
+              <div>
+                <p class="section-kicker">CATALOG</p>
+                <h2 id="routesHeading">模型目录</h2>
+                <p class="section-meta">控制 CC Switch 可见模型，并验证精确映射</p>
+              </div>
+              <span id="routeCount" class="count-badge">—</span>
+            </div>
+
+            <div class="model-toolbar" aria-label="模型目录工具栏">
+              <div id="modelViewTabs" class="view-tabs" role="group" aria-label="模型视图">
+                <button type="button" data-model-view="published" aria-pressed="true">已发布</button>
+                <button type="button" data-model-view="all" aria-pressed="false">全部</button>
+                <button type="button" data-model-view="issues" aria-pressed="false">异常</button>
+              </div>
+
+              <div class="route-filters">
+                <label class="search-field">
+                  <span class="sr-only">搜索模型或 Group</span>
+                  <span data-lucide="search"></span>
+                  <input id="routeSearch" type="search" placeholder="搜索模型或 Group" autocomplete="off">
+                </label>
+                <label class="select-field">
+                  <span class="sr-only">筛选 Group</span>
+                  <select id="groupFilter" aria-label="筛选 Group">
+                    <option value="all">全部 Group</option>
+                  </select>
+                  <span data-lucide="chevron-down"></span>
+                </label>
+                <label class="select-field">
+                  <span class="sr-only">筛选可用状态</span>
+                  <select id="routeStatusFilter" aria-label="筛选可用状态">
+                    <option value="all">全部可用状态</option>
+                    <option value="routable">实测可用</option>
+                    <option value="attention">待实测 / 待检查</option>
+                    <option value="hidden">已隐藏</option>
+                    <option value="blocked">不可发布</option>
+                  </select>
+                  <span data-lucide="chevron-down"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="route-resolver" aria-labelledby="previewHeading">
+              <div class="route-resolver-heading">
+                <div>
+                  <h3 id="previewHeading">验证模型映射</h3>
+                  <p>输入模型 ID，确认其上游 Group 与协议处理。</p>
+                </div>
+                <div id="resolveResult" class="resolve-result" aria-live="polite">
+                  <span class="resolve-idle">等待解析</span>
+                </div>
+              </div>
+
+              <form id="resolveForm" class="resolve-form">
+                <label class="input-with-icon resolve-model-field">
+                  <span class="sr-only">模型 ID</span>
+                  <span data-lucide="route"></span>
+                  <input id="modelInput" name="model" type="text" list="routeModels" placeholder="模型 ID，例如 gpt-5.6-sol" autocomplete="off" required>
+                  <datalist id="routeModels"></datalist>
+                </label>
+
+                <fieldset class="endpoint-fieldset">
+                  <legend class="sr-only">端点</legend>
+                  <div class="segmented-control">
+                    <label>
+                      <input type="radio" name="endpoint" value="/v1/responses" checked>
+                      <span>Responses</span>
+                    </label>
+                    <label>
+                      <input type="radio" name="endpoint" value="/v1/chat/completions">
+                      <span>Chat Completions</span>
+                    </label>
+                  </div>
+                </fieldset>
+
+                <button id="resolveButton" class="button button-secondary resolve-button" type="submit">
+                  <span data-lucide="route"></span>
+                  <span>解析</span>
+                </button>
+              </form>
+            </div>
+
+            <div class="table-frame models-table-frame">
+              <table class="data-table responsive-table models-table">
+                <thead>
+                  <tr>
+                    <th scope="col">模型</th>
+                    <th scope="col">目标 Group</th>
+                    <th scope="col">平台</th>
+                    <th scope="col">发布</th>
+                    <th scope="col">目录</th>
+                    <th scope="col">可用性</th>
+                    <th scope="col">最近请求</th>
+                  </tr>
+                </thead>
+                <tbody id="routesBody">
+                  <tr class="loading-row"><td colspan="7"><span class="spinner" aria-hidden="true"></span>正在加载模型映射</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section id="client-setup" class="section client-setup-section" aria-labelledby="clientConfigHeading">
+            <div class="section-heading">
+              <div>
+                <p class="section-kicker">DOWNSTREAM</p>
+                <h2 id="clientConfigHeading">CC Switch 配置</h2>
+                <p class="section-meta">低频设置：CC Switch 只连接 Model Bridge，不使用 Sub2API Group Key。</p>
+              </div>
+            </div>
+
+            <details id="clientSetupDetails" class="client-setup-details">
+              <summary>
+                <span>
+                  <strong>查看接入配置</strong>
+                  <small>Base URL、Bridge Token 与一键导入</small>
+                </span>
+                <span data-lucide="chevron-down" class="disclosure-icon"></span>
+              </summary>
+
+              <div id="clientConfigPanel" class="client-config-panel" aria-busy="true">
+                <div class="client-config-grid">
+                  <label class="config-field">
+                    <span>Provider</span>
+                    <input id="providerName" type="text" value="正在加载" readonly>
+                  </label>
+                  <div class="config-field config-field-wide">
+                    <label for="clientBaseURL">Base URL</label>
+                    <div class="config-input-actions">
+                      <input id="clientBaseURL" type="text" value="正在加载" readonly spellcheck="false">
+                      <button id="copyBaseURLButton" class="button button-secondary button-compact" type="button" aria-label="复制 CC Switch Base URL" disabled><span data-lucide="copy"></span><span>复制</span></button>
+                    </div>
+                  </div>
+                  <div class="config-field config-field-wide">
+                    <label for="clientAPIKey">API Key · Bridge Token</label>
+                    <div class="config-input-actions config-token-actions">
+                      <input id="clientAPIKey" type="password" value="" readonly autocomplete="off" spellcheck="false" aria-describedby="clientTokenHint">
+                      <button id="toggleTokenButton" class="button button-secondary button-compact" type="button" aria-label="显示 Bridge Token" aria-pressed="false" disabled><span data-lucide="eye" class="token-visibility-icon"></span><span class="button-label">显示</span></button>
+                      <button id="copyAPIKeyButton" class="button button-secondary button-compact" type="button" aria-label="复制 Bridge Token" disabled><span data-lucide="copy"></span><span>复制</span></button>
+                    </div>
+                    <small id="clientTokenHint">Token 默认遮罩，只通过本机同源接口读取，响应不缓存。</small>
+                  </div>
+                  <label class="config-field">
+                    <span>默认模型</span>
+                    <input id="clientDefaultModel" type="text" value="正在加载" readonly>
+                  </label>
+                  <label class="config-field">
+                    <span>wire_api</span>
+                    <input id="clientWireAPI" type="text" value="正在加载" readonly>
+                  </label>
+                  <label class="config-field">
+                    <span>supports_websockets</span>
+                    <input id="clientWebSockets" type="text" value="正在加载" readonly>
+                  </label>
+                </div>
+
+                <div class="client-config-footer">
+                  <p id="clientConfigStatus" class="client-config-status" role="status">正在读取 Model Bridge 客户端配置</p>
+                  <div class="client-config-buttons">
+                    <button id="copyFullConfigButton" class="button button-secondary" type="button" aria-label="复制完整 CC Switch 配置" disabled><span data-lucide="copy"></span><span>复制完整配置</span></button>
+                    <button id="importCCSwitchButton" class="button button-primary" type="button" disabled><span data-lucide="file-input"></span><span>导入为新 Provider</span></button>
+                  </div>
+                </div>
+                <p class="client-config-note">导入会新增一个未启用的 Codex Provider，不覆盖同名配置；确认模型目录后再切换。</p>
+              </div>
+            </details>
+          </section>
+
+          <section id="requests" class="section requests-section" aria-labelledby="requestsHeading">
+            <div class="section-heading">
+              <div>
+                <p class="section-kicker">TRAFFIC</p>
+                <h2 id="requestsHeading">请求监控</h2>
+                <p id="requestsMeta" class="section-meta">最多显示最近 100 条内存记录</p>
+              </div>
+            </div>
+
+            <div id="requestMetrics" class="request-metrics" aria-label="最近请求指标">
+              <div class="metric-skeleton" aria-hidden="true"></div>
+              <div class="metric-skeleton" aria-hidden="true"></div>
+              <div class="metric-skeleton" aria-hidden="true"></div>
+              <div class="metric-skeleton" aria-hidden="true"></div>
+            </div>
+
+            <div class="table-frame requests-table-frame">
+              <table class="data-table responsive-table requests-table">
+                <thead>
+                  <tr>
+                    <th scope="col">时间 / 请求</th>
+                    <th scope="col">端点 / 模型</th>
+                    <th scope="col">Group</th>
+                    <th scope="col">状态</th>
+                    <th scope="col">流式</th>
+                    <th scope="col">TTFB</th>
+                    <th scope="col">TTFT</th>
+                    <th scope="col">总耗时</th>
+                  </tr>
+                </thead>
+                <tbody id="requestsBody">
+                  <tr class="loading-row"><td colspan="8"><span class="spinner" aria-hidden="true"></span>正在加载请求记录</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </main>
+      </div>
+    </div>
 
     <div id="toastRegion" class="toast-region" aria-live="polite" aria-atomic="true"></div>
   </body>

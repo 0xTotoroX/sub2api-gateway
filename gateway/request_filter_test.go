@@ -47,10 +47,11 @@ func TestPrepareUpstreamBodyLeavesUnfilteredRequestsUnchanged(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			original := []byte(test.body)
 			snapshot := append([]byte(nil), original...)
-			got, err := prepareUpstreamBody(original, test.platform, test.path)
+			prepared, err := prepareUpstreamBody(original, test.platform, test.path, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
+			got := prepared.Body
 			if !bytes.Equal(got, snapshot) {
 				t.Fatalf("body changed:\n got: %s\nwant: %s", got, snapshot)
 			}
@@ -75,10 +76,11 @@ func TestPrepareUpstreamBodyFiltersAnthropicHostedSearchTypes(t *testing.T) {
 	}`)
 	snapshot := append([]byte(nil), body...)
 
-	got, err := prepareUpstreamBody(body, "anthropic", "/v1/responses")
+	prepared, err := prepareUpstreamBody(body, "anthropic", "/v1/responses", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	got := prepared.Body
 	if !bytes.Equal(body, snapshot) {
 		t.Fatal("input body was mutated")
 	}
@@ -111,10 +113,11 @@ func TestPrepareUpstreamBodyDropsToolsAndChoiceWhenOnlySearchRemains(t *testing.
 		"tool_choice":"required"
 	}`)
 
-	got, err := prepareUpstreamBody(body, "anthropic", "/v1/responses")
+	prepared, err := prepareUpstreamBody(body, "anthropic", "/v1/responses", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	got := prepared.Body
 	var request map[string]json.RawMessage
 	if err := json.Unmarshal(got, &request); err != nil {
 		t.Fatal(err)
@@ -137,10 +140,11 @@ func TestPrepareUpstreamBodyKeepsFunctionAndValidChoice(t *testing.T) {
 		"tool_choice":{"type":"function","name":"get_weather"}
 	}`)
 
-	got, err := prepareUpstreamBody(body, "anthropic", "/v1/responses")
+	prepared, err := prepareUpstreamBody(body, "anthropic", "/v1/responses", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	got := prepared.Body
 	var request struct {
 		Tools      []json.RawMessage `json:"tools"`
 		ToolChoice json.RawMessage   `json:"tool_choice"`
@@ -177,10 +181,11 @@ func TestPrepareUpstreamBodyDropsChoiceTargetingRemovedSearch(t *testing.T) {
 		"tool_choice":{"type":"google_search"}
 	}`)
 
-	got, err := prepareUpstreamBody(body, "anthropic", "/v1/responses")
+	prepared, err := prepareUpstreamBody(body, "anthropic", "/v1/responses", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	got := prepared.Body
 	var request map[string]json.RawMessage
 	if err := json.Unmarshal(got, &request); err != nil {
 		t.Fatal(err)
@@ -276,5 +281,106 @@ func TestProxyScopesAnthropicHostedSearchFilterToResponses(t *testing.T) {
 				t.Fatalf("forwarded tools = %#v, want only lookup function", forwarded.Tools)
 			}
 		})
+	}
+}
+
+
+func TestPrepareUpstreamBodyFlattensAnthropicNamespaceTools(t *testing.T) {
+	body := []byte(`{
+		"model":"claude-test",
+		"tools":[
+			{"type":"function","name":"shell"},
+			{"type":"namespace","name":"node_repl","tools":[
+				{"type":"function","name":"js","description":"run js","parameters":{"type":"object","properties":{}}}
+			]},
+			{"type":"web_search"}
+		],
+		"tool_choice":{"type":"namespace","name":"node_repl"},
+		"input":[
+			{"type":"function_call","call_id":"c1","name":"js","namespace":"node_repl","arguments":"{}"}
+		]
+	}`)
+	prepared, err := prepareUpstreamBody(body, "anthropic", "/v1/responses", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var request struct {
+		Tools []struct {
+			Type string `json:"type"`
+			Name string `json:"name"`
+		} `json:"tools"`
+		ToolChoice json.RawMessage `json:"tool_choice"`
+		Input []struct {
+			Type      string `json:"type"`
+			Name      string `json:"name"`
+			Namespace string `json:"namespace"`
+		} `json:"input"`
+	}
+	if err := json.Unmarshal(prepared.Body, &request); err != nil {
+		t.Fatal(err)
+	}
+	if len(request.Tools) != 2 {
+		t.Fatalf("tools=%#v, want shell + flattened namespace child", request.Tools)
+	}
+	if request.Tools[0].Type != "function" || request.Tools[0].Name != "shell" {
+		t.Fatalf("first tool=%#v", request.Tools[0])
+	}
+	if request.Tools[1].Type != "function" || request.Tools[1].Name != "node_repl__js" {
+		t.Fatalf("flattened tool=%#v", request.Tools[1])
+	}
+	var choice string
+	if err := json.Unmarshal(request.ToolChoice, &choice); err != nil || choice != "auto" {
+		t.Fatalf("tool_choice=%s err=%v, want auto", request.ToolChoice, err)
+	}
+	if len(request.Input) != 1 || request.Input[0].Name != "node_repl__js" || request.Input[0].Namespace != "" {
+		t.Fatalf("input call=%#v", request.Input)
+	}
+	if prepared.NamespaceNames["node_repl__js"] != (namespacedToolName{Namespace: "node_repl", Name: "js"}) {
+		t.Fatalf("namespace map=%#v", prepared.NamespaceNames)
+	}
+}
+
+func TestRestoreResponsesNamespacePayloadRewritesFunctionCalls(t *testing.T) {
+	names := map[string]namespacedToolName{
+		"node_repl__js": {Namespace: "node_repl", Name: "js"},
+	}
+	payload := []byte(`{"type":"response.output_item.done","item":{"type":"function_call","name":"node_repl__js","arguments":"{}"}}`)
+	got, changed, err := restoreResponsesNamespacePayload(payload, names)
+	if err != nil || !changed {
+		t.Fatalf("changed=%v err=%v got=%s", changed, err, got)
+	}
+	if !bytes.Contains(got, []byte(`"name":"js"`)) || !bytes.Contains(got, []byte(`"namespace":"node_repl"`)) {
+		t.Fatalf("restored=%s", got)
+	}
+}
+
+func TestRestoreNamespaceSSERewritesDataFrames(t *testing.T) {
+	names := map[string]namespacedToolName{
+		"node_repl__js": {Namespace: "node_repl", Name: "js"},
+	}
+	payload := []byte("event: response.output_item.done\ndata: {\"item\":{\"type\":\"function_call\",\"name\":\"node_repl__js\"}}\n\ndata: [DONE]\n\n")
+	got, changed, err := restoreNamespaceSSE(payload, names)
+	if err != nil || !changed {
+		t.Fatalf("changed=%v err=%v got=%s", changed, err, got)
+	}
+	if !bytes.Contains(got, []byte(`"name":"js"`)) || !bytes.Contains(got, []byte(`"namespace":"node_repl"`)) {
+		t.Fatalf("restored=%s", got)
+	}
+	if !bytes.Contains(got, []byte("data: [DONE]")) {
+		t.Fatalf("missing done frame: %s", got)
+	}
+}
+
+func TestPrepareUpstreamBodyLeavesOpenAINamespaceUnchanged(t *testing.T) {
+	body := []byte(`{"model":"gpt-test","tools":[{"type":"namespace","name":"node_repl","tools":[{"type":"function","name":"js"}]}]}`)
+	prepared, err := prepareUpstreamBody(body, "openai", "/v1/responses", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(prepared.Body, body) {
+		t.Fatalf("openai body changed: %s", prepared.Body)
+	}
+	if prepared.NamespaceNames != nil {
+		t.Fatalf("unexpected namespace map: %#v", prepared.NamespaceNames)
 	}
 }

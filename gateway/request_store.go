@@ -11,19 +11,22 @@ import (
 const defaultRequestHistoryLimit = 200
 
 type requestRecord struct {
-	At          time.Time `json:"at"`
-	RequestID   string    `json:"request_id"`
-	Endpoint    string    `json:"endpoint"`
-	Model       string    `json:"model"`
-	GroupID     int       `json:"group_id"`
-	GroupName   string    `json:"group_name"`
-	Platform    string    `json:"platform"`
-	Status      int       `json:"status"`
-	Stream      bool      `json:"stream"`
-	TTFBMillis  *int64    `json:"ttfb_ms"`
-	TTFTMillis  *int64    `json:"ttft_ms"`
-	TotalMillis int64     `json:"total_ms"`
-	ErrorCode   string    `json:"error_code,omitempty"`
+	At           time.Time `json:"at"`
+	RequestID    string    `json:"request_id"`
+	Endpoint     string    `json:"endpoint"`
+	Model        string    `json:"model"`
+	GroupID      int       `json:"group_id"`
+	GroupName    string    `json:"group_name"`
+	Platform     string    `json:"platform"`
+	Status       int       `json:"status"`
+	Stream       bool      `json:"stream"`
+	RequestBytes int64     `json:"request_bytes,omitempty"`
+	TTFBMillis   *int64    `json:"ttfb_ms"`
+	TTFTMillis   *int64    `json:"ttft_ms"`
+	TotalMillis  int64     `json:"total_ms"`
+	ErrorCode    string    `json:"error_code,omitempty"`
+	ErrorSource  string    `json:"error_source,omitempty"`
+	ErrorPhase   string    `json:"error_phase,omitempty"`
 }
 
 type requestTrafficSummary struct {
@@ -57,6 +60,9 @@ func (s *requestStore) add(record requestRecord) {
 	}
 	record.At = record.At.UTC()
 	record.Model = truncateUTF8(record.Model, maxModelIDBytes)
+	if record.ErrorCode != "" && (record.ErrorSource == "" || record.ErrorPhase == "") {
+		record.ErrorSource, record.ErrorPhase = requestErrorLocation(record.ErrorCode)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.records) == s.capacity {
@@ -150,6 +156,7 @@ func (g *Gateway) recordRequest(
 	r *http.Request,
 	group GroupConfig,
 	model string,
+	requestBytes int64,
 	status int,
 	stream bool,
 	metrics responseMetrics,
@@ -160,20 +167,53 @@ func (g *Gateway) recordRequest(
 		return
 	}
 	g.requests.add(requestRecord{
-		At:          time.Now(),
-		RequestID:   strings.TrimSpace(r.Header.Get("X-Request-ID")),
-		Endpoint:    adminEndpointName(r.URL.Path),
-		Model:       model,
-		GroupID:     group.ID,
-		GroupName:   group.DisplayName,
-		Platform:    group.Platform,
-		Status:      status,
-		Stream:      stream,
-		TTFBMillis:  durationMillisPointer(metrics.TTFB),
-		TTFTMillis:  durationMillisPointer(metrics.TTFT),
-		TotalMillis: durationMillis(total),
-		ErrorCode:   errorCode,
+		At:           time.Now(),
+		RequestID:    strings.TrimSpace(r.Header.Get("X-Request-ID")),
+		Endpoint:     adminEndpointName(r.URL.Path),
+		Model:        model,
+		GroupID:      group.ID,
+		GroupName:    group.DisplayName,
+		Platform:     group.Platform,
+		Status:       status,
+		Stream:       stream,
+		RequestBytes: requestBytes,
+		TTFBMillis:   durationMillisPointer(metrics.TTFB),
+		TTFTMillis:   durationMillisPointer(metrics.TTFT),
+		TotalMillis:  durationMillis(total),
+		ErrorCode:    errorCode,
 	})
+}
+
+func requestErrorLocation(code string) (source, phase string) {
+	switch code {
+	case "invalid_gateway_token", "invalid_admin_token":
+		return "gateway", "authentication"
+	case "request_body_too_large", "request_body_read_failed":
+		return "gateway", "request_body"
+	case "request_body_empty", "request_body_invalid_json", "model_missing", "model_invalid", "model_too_long":
+		return "gateway", "request_validation"
+	case "model_not_configured", "group_disabled", "model_disabled", "group_key_missing":
+		return "gateway", "routing"
+	case "request_filter_failed":
+		return "gateway", "compatibility_filter"
+	case "catalog_unavailable", "model_not_in_catalog":
+		return "gateway", "catalog"
+	case "invalid_upstream_url":
+		return "gateway", "upstream_config"
+	case "build_upstream_request_failed":
+		return "gateway", "upstream_request"
+	case "upstream_connect_failed", "upstream_timeout":
+		return "transport", "upstream_connect"
+	case "response_copy_failed":
+		return "transport", "response_stream"
+	}
+	if strings.HasPrefix(code, "upstream_http_") {
+		return "upstream", "upstream_response"
+	}
+	if code != "" {
+		return "gateway", "proxy"
+	}
+	return "", ""
 }
 
 func durationMillisPointer(value time.Duration) *int64 {
