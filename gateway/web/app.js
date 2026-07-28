@@ -163,7 +163,7 @@ function bindEvents() {
   elements.resolveForm.addEventListener("change", scheduleResolvePreview);
   elements.toggleTokenButton.addEventListener("click", toggleClientToken);
   elements.copyBaseURLButton.addEventListener("click", () => copyClientValue("base_url", "Base URL"));
-  elements.copyAPIKeyButton.addEventListener("click", () => copyClientValue("api_key", "Bridge Token"));
+  elements.copyAPIKeyButton.addEventListener("click", () => copyClientValue("api_key", "Gateway Token"));
   elements.copyFullConfigButton.addEventListener("click", copyFullClientConfig);
   elements.importCCSwitchButton.addEventListener("click", importCCSwitchProvider);
   elements.settingsForm.addEventListener("submit", saveSettings);
@@ -450,7 +450,7 @@ async function loadSettings() {
   try {
     state.settings = normalizeSettings(await getJSON(API.settings));
     renderSettings();
-    elements.settingsStatus.textContent = "修改后会保存到 Model Bridge，并立即刷新已启用通路的模型目录。";
+    elements.settingsStatus.textContent = "修改后会保存到 Gateway，并立即刷新已启用通路的模型目录。";
   } catch (error) {
     state.settings = null;
     elements.settingsGroups.replaceChildren(compactEmptyState(`设置读取失败：${errorMessage(error)}`));
@@ -638,7 +638,7 @@ async function loadClientConfig({ force = false } = {}) {
   const generation = state.clientConfigGeneration;
   state.clientConfigLoading = true;
   elements.clientConfigPanel.setAttribute("aria-busy", "true");
-  elements.clientConfigStatus.textContent = "正在读取 Model Bridge 客户端配置";
+  elements.clientConfigStatus.textContent = "正在读取 Gateway 客户端配置";
   elements.clientConfigStatus.className = "client-config-status";
   hideClientToken();
 
@@ -684,8 +684,8 @@ function invalidateClientConfig({ resetFingerprint = false } = {}) {
   setClientConfigButtons(false);
   elements.clientConfigPanel.setAttribute("aria-busy", "false");
   elements.clientConfigStatus.textContent = clientSetupIsOpen()
-    ? "桥接配置已变更，正在重新读取"
-    : "桥接配置已变更，展开后重新读取";
+    ? "网关配置已变更，正在重新读取"
+    : "网关配置已变更，展开后重新读取";
   elements.clientConfigStatus.className = "client-config-status";
   if (clientSetupIsOpen()) void loadClientConfig({ force: true });
 }
@@ -745,7 +745,7 @@ function toggleClientToken() {
     elements.clientAPIKey.value = String(state.clientConfig.api_key);
     setTokenVisibilityButton(true);
     elements.toggleTokenButton.setAttribute("aria-pressed", "true");
-    elements.toggleTokenButton.setAttribute("aria-label", "隐藏 Bridge Token");
+    elements.toggleTokenButton.setAttribute("aria-label", "隐藏 Gateway Token");
   } else {
     hideClientToken();
   }
@@ -757,7 +757,7 @@ function hideClientToken() {
   elements.clientAPIKey.value = state.clientConfig?.api_key ? CLIENT_TOKEN_MASK : "";
   setTokenVisibilityButton(false);
   elements.toggleTokenButton.setAttribute("aria-pressed", "false");
-  elements.toggleTokenButton.setAttribute("aria-label", "显示 Bridge Token");
+  elements.toggleTokenButton.setAttribute("aria-label", "显示 Gateway Token");
 }
 
 function setTokenVisibilityButton(visible) {
@@ -803,7 +803,7 @@ function importCCSwitchProvider() {
   const query = new URLSearchParams({
     resource: "provider",
     app: "codex",
-    name: config.provider_name || "Sub2API Bridge",
+    name: config.provider_name || "Sub2API Gateway",
     endpoint: config.base_url || "",
     apiKey: config.api_key || "",
     model: config.default_model || "",
@@ -872,7 +872,7 @@ function renderSummary(overview, metrics) {
   latencyItem.append(ttftSparkline(state.requests));
 
   elements.summaryStrip.replaceChildren(
-    summaryItem("Model Bridge", gatewayState.label, gatewayState.tone, gateway.upstream_url || "上游地址未报告"),
+    summaryItem("Gateway", gatewayState.label, gatewayState.tone, gateway.upstream_url || "上游地址未报告"),
     summaryItem("模型目录", `${publishedModels} 个已发布`, catalogState.tone, `${catalogState.label} · 刷新 ${formatDateTime(catalog.refreshed_at)}`),
     summaryItem(
       "上游通路",
@@ -977,7 +977,7 @@ function topologyBridge(meta, publishedModels, availableGroups, activeGroups) {
     node("div", "topology-node-head", [
       iconElement("shield-check", "topology-node-icon"),
       node("span", "topology-node-identity", [
-        textEl("span", "topology-node-kicker", "MODEL BRIDGE"),
+        textEl("span", "topology-node-kicker", "GATEWAY"),
         textEl("span", `topology-node-status tone-${meta.tone}`, meta.label),
       ]),
     ]),
@@ -1947,8 +1947,8 @@ function endpointLabel(endpoint) {
 function reasonText(reason) {
   const labels = {
     model_not_configured: "模型未配置映射",
-    group_disabled: "目标 Group 已在 Model Bridge 中停用",
-    model_disabled: "模型已在 Model Bridge 中隐藏",
+    group_disabled: "目标 Group 已在 Gateway 中停用",
+    model_disabled: "模型已在 Gateway 中隐藏",
     group_key_missing: "目标 Group 未配置访问密钥",
     model_not_in_catalog: "模型未出现在当前上游目录",
     group_unavailable: "目标 Group 当前不可用",
