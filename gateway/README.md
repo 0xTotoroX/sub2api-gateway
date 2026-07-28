@@ -1,6 +1,6 @@
-# Sub2API Model Bridge
+# Sub2API Gateway
 
-This service bridges multiple Sub2API Group catalogs into one guarded,
+This local Gateway aggregates multiple Sub2API Group catalogs into one guarded,
 OpenAI-compatible catalog for CC Switch. Inference requests travel in the
 opposite direction and select a Sub2API Group key from the live upstream model cache, with optional seed preferences.
 
@@ -9,8 +9,8 @@ It never discovers Groups or credentials; operators provide the shared upstream
 URL and each configured Group key.
 
 ```text
-Catalog: Sub2API Groups -> Model Bridge -> CC Switch
-Request: CC Switch/Codex -> Model Bridge -> Sub2API Group (cache-routed)
+Catalog: Sub2API Groups -> Sub2API Gateway -> CC Switch
+Request: CC Switch/Codex -> Sub2API Gateway -> Sub2API Group (cache-routed)
 ```
 
 ## Layout
@@ -49,7 +49,7 @@ redacted snapshots and applies same-origin control changes,
 while `request_store.go` keeps at most 200 summaries in process memory.
 The boundary is deliberate: routing never reads local databases or live service
 files. The Web layer never receives request bodies or saved Sub2API group keys;
-local-only client-config endpoint exposes only the Bridge token after a
+local-only client-config endpoint exposes only the Gateway token after a
 same-origin dashboard POST so it can be copied into CC Switch.
 
 ## Configuration
@@ -88,7 +88,7 @@ the state volume. Saved Group keys are never returned by `GET /admin/api/setting
 the response contains only `key_configured` and `key_source`. Blank key inputs
 retain the current value, while an explicit clear control stores an empty
 override. Health and refresh responses likewise report only whether a group key
-is configured. The Bridge token is returned only by the local
+is configured. The Gateway token is returned only by the local
 `POST /admin/api/client-config` dashboard endpoint with `Cache-Control: no-store`;
 it is never included in overview, health, request history, or logs.
 
@@ -99,15 +99,15 @@ not add, remove, or rename groups after Sub2API changes. Update `router.json` an
 restart/rebuild the service when routing policy changes.
 
 `max_body_bytes` applies only to inference proxy requests. `0`, the default and
-live setting, means the Bridge imposes no request-body size limit; a positive
+live setting, means the Gateway imposes no request-body size limit; a positive
 value enables an explicit local cap. Admin control endpoints keep their separate
 small limits because their schemas are fixed. Inference bodies are still buffered
-in memory so the Bridge can read `model` for routing and apply the scoped
+in memory so the Gateway can read `model` for routing and apply the scoped
 Anthropic compatibility filter; final protocol and context limits belong to
 Sub2API and the selected upstream.
 
 Publishing control is deliberately separate from routing policy. `router.json`
-defines everything the Model Bridge knows; the state file defines which known Groups
+defines everything the Gateway knows; the state file defines which known Groups
 and models are exposed to clients. On the first start all configured routes are
 enabled. Once a state file exists, newly added Groups or models start disabled
 until explicitly published from the dashboard. Unknown IDs in the state file
@@ -135,7 +135,7 @@ therefore preserve publication controls and Web-managed upstream settings.
 
 The client-facing `ROUTER_TOKEN` remains in `../deploy/.env`, which must stay
 mode `600`. Group keys may come from the same file or the Web settings store.
-CC Switch receives only the Bridge token stored as `ROUTER_TOKEN`; the five group
+CC Switch receives only the Gateway token stored as `ROUTER_TOKEN`; the five group
 keys never leave the Gateway runtime or appear in an Admin response.
 
 ## Endpoints
@@ -163,7 +163,7 @@ keys never leave the Gateway runtime or appear in an Admin response.
 - `POST /admin/api/groups/{id}/enabled`: same-origin Group publishing switch.
 - `POST /admin/api/models/enabled`: same-origin per-model publishing switch.
 - `POST /admin/api/client-config`: same-origin, no-store CC Switch settings,
-  including the Bridge token for local display/copy.
+  including the Gateway token for local display/copy.
 - `GET /admin/api/settings`: redacted current upstream and Group-key sources.
 - `POST /admin/api/settings`: same-origin runtime settings update followed by a
   model-catalog refresh; saved Group key values are never echoed.
@@ -195,9 +195,9 @@ health flag:
 3. `cached_available`: a current or retained catalog can route the model.
 4. `last_request`: an observed proxy request and its status/TTFB/TTFT/total.
 
-The Overview renders the catalog flow as `Sub2API Groups -> Model Bridge -> CC
+The Overview renders the catalog flow as `Sub2API Groups -> Sub2API Gateway -> CC
 Switch` from the same redacted payload. Inference requests still travel from CC
-Switch through the Bridge to the exactly mapped Group. Each Group node remains
+Switch through the Gateway to the exactly mapped Group. Each Group node remains
 visible when disabled and opens
 the corresponding filtered model view when selected. `web/icons.js` is the only
 interface-icon source: it embeds a pinned Lucide node subset locally, with no CDN,
@@ -252,14 +252,14 @@ total time, request-body byte count, and classified error metadata. It never
 stores request or response content, Authorization, or Group keys.
 
 Every inference failure is classified by `error_source`, `error_phase`, and
-`error_code`. Bridge-generated errors also return those values through
+`error_code`. Gateway-generated errors also return those values through
 `X-Gateway-Error-Source`, `X-Gateway-Error-Phase`, and
 `X-Gateway-Error-Code`, with `error.code` in the OpenAI-compatible JSON body.
 Non-2xx responses received from Sub2API keep their original body and are marked
 `upstream / upstream_response`; connection and stream-copy failures are marked
 `transport`. The same `X-Request-ID` is forwarded into Sub2API and restored on
-the client response, so one ID correlates the Codex error, Bridge request
-history, Bridge logs, and Sub2API logs.
+the client response, so one ID correlates the Codex error, Gateway request
+history, Gateway logs, and Sub2API logs.
 
 ### Anthropic hosted-search compatibility
 
