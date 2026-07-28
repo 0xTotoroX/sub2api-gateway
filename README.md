@@ -41,6 +41,15 @@
 
 Gateway 仍保留按精确 Group ID 路由、独立发布开关与请求观测能力；Composite 则按目标平台及其绑定账号池调度。请按实际需求判断迁移时机。
 
+### Codex / CC Switch 当前限制
+
+> [!WARNING]
+> 截至 2026-07-28，CC Switch 为部分第三方 `Responses` Provider 生成的 Codex 模型目录，可能只声明 `none` 与 `high` 两档推理强度。因此 Codex 菜单不会提供 `low`、`medium`、`xhigh`、`max` 或 `ultra`，即使 Sub2API 的上游模型本身可能支持这些值。
+>
+> 这是 CC Switch 的模型能力目录兼容性限制，不代表 Sub2API Composite 不能路由该模型。迁移前请实际验证 Codex 菜单、工具调用和流式请求；如果工作流依赖完整的模型级能力声明，请保留可工作的 `:4000` Gateway，直到 CC Switch 的对应修复进入正式版本。
+>
+> 相关进展：[Issue #5266](https://github.com/farion1231/cc-switch/issues/5266)、[Issue #5234](https://github.com/farion1231/cc-switch/issues/5234)、[PR #5265](https://github.com/farion1231/cc-switch/pull/5265)。
+
 ## 使用现有 Gateway
 
 ```bash
