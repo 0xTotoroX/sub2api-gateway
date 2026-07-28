@@ -6,7 +6,7 @@
     <meta name="color-scheme" content="light dark">
     <meta name="theme-color" content="#f7f9f9" media="(prefers-color-scheme: light)">
     <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
-    <title>Sub2API Model Bridge</title>
+    <title>Sub2API Gateway</title>
     <link rel="icon" href="/admin/icon.svg" type="image/svg+xml">
     <link rel="stylesheet" href="/admin/styles.css">
     <script src="/admin/icons.js" defer></script>
@@ -21,7 +21,7 @@
           <img class="brand-mark" src="/admin/icon.svg" alt="">
           <div class="brand-copy">
             <span class="brand-eyebrow">SUB2API</span>
-            <strong>Model Bridge</strong>
+            <strong>Gateway</strong>
           </div>
           <span class="local-pill">LOCAL</span>
         </div>
@@ -66,10 +66,10 @@
         <header class="app-header app-topbar">
           <div class="topbar-copy">
             <div class="topbar-title-row">
-              <h1>桥接控制台</h1>
+              <h1>网关控制台</h1>
               <span class="local-pill mobile-local-pill">LOCAL</span>
             </div>
-            <p id="headerMeta" class="header-meta">正在连接 Model Bridge</p>
+            <p id="headerMeta" class="header-meta">正在连接 Gateway</p>
           </div>
 
           <nav class="header-actions" aria-label="显示与目录操作">
@@ -129,14 +129,14 @@
                     <p class="topology-kicker"><span data-lucide="network"></span>目录流向</p>
                     <h3 id="topologyHeading">Sub2API 接入，CC Switch 使用</h3>
                   </div>
-                  <p>Sub2API → Bridge → CC Switch</p>
+                  <p>Sub2API → Gateway → CC Switch</p>
                 </div>
-                <div id="routeTopology" class="route-topology is-loading" aria-label="Sub2API Group 汇入 Model Bridge 并发布到 CC Switch 的目录桥接图" aria-live="polite">
-                  <div class="topology-loading"><span class="spinner" aria-hidden="true"></span>正在构建桥接图</div>
+                <div id="routeTopology" class="route-topology is-loading" aria-label="Sub2API Group 汇入 Gateway 并发布到 CC Switch 的目录流向图" aria-live="polite">
+                  <div class="topology-loading"><span class="spinner" aria-hidden="true"></span>正在构建网关流向图</div>
                 </div>
               </article>
 
-              <div id="summaryStrip" class="summary-strip" aria-label="Model Bridge 运行指标">
+              <div id="summaryStrip" class="summary-strip" aria-label="Gateway 运行指标">
                 <div class="summary-item is-loading"><span class="skeleton skeleton-label"></span><span class="skeleton skeleton-value"></span></div>
                 <div class="summary-item is-loading"><span class="skeleton skeleton-label"></span><span class="skeleton skeleton-value"></span></div>
                 <div class="summary-item is-loading"><span class="skeleton skeleton-label"></span><span class="skeleton skeleton-value"></span></div>
@@ -151,7 +151,7 @@
               <div>
                 <p class="section-kicker">UPSTREAM</p>
                 <h2 id="settingsHeading">Sub2API 配置</h2>
-                <p class="section-meta">设置 Model Bridge 要连接的实例，以及每条静态 Group 通路的访问密钥。</p>
+                <p class="section-meta">设置 Gateway 要连接的实例，以及每条静态 Group 通路的访问密钥。</p>
               </div>
               <span id="settingsPersistedBadge" class="status-badge tone-neutral">正在读取</span>
             </div>
@@ -160,7 +160,7 @@
               <div class="settings-upstream">
                 <div class="settings-field-copy">
                   <label for="settingsUpstreamURL">Sub2API Base URL</label>
-                  <p>填写 Model Bridge 容器能够访问的完整地址，包含协议和端口。</p>
+                  <p>填写 Gateway 容器能够访问的完整地址，包含协议和端口。</p>
                 </div>
                 <div class="settings-input-block">
                   <input id="settingsUpstreamURL" name="upstream_url" type="url" inputmode="url" placeholder="http://sub2api:8080" autocomplete="off" spellcheck="false" required>
@@ -171,7 +171,7 @@
               <div class="settings-groups-heading">
                 <div>
                   <h3>Group API keys</h3>
-                  <p>密钥只写入 Model Bridge 的持久化设置；已保存的值不会回显到页面。</p>
+                  <p>密钥只写入 Gateway 的持久化设置；已保存的值不会回显到页面。</p>
                 </div>
                 <span>留空保持原值</span>
               </div>
@@ -323,7 +323,7 @@
               <div>
                 <p class="section-kicker">DOWNSTREAM</p>
                 <h2 id="clientConfigHeading">CC Switch 配置</h2>
-                <p class="section-meta">低频设置：CC Switch 只连接 Model Bridge，不使用 Sub2API Group Key。</p>
+                <p class="section-meta">低频设置：CC Switch 只连接 Gateway，不使用 Sub2API Group Key。</p>
               </div>
             </div>
 
@@ -331,7 +331,7 @@
               <summary>
                 <span>
                   <strong>查看接入配置</strong>
-                  <small>Base URL、Bridge Token 与一键导入</small>
+                  <small>Base URL、Gateway Token 与一键导入</small>
                 </span>
                 <span data-lucide="chevron-down" class="disclosure-icon"></span>
               </summary>
@@ -350,11 +350,11 @@
                     </div>
                   </div>
                   <div class="config-field config-field-wide">
-                    <label for="clientAPIKey">API Key · Bridge Token</label>
+                    <label for="clientAPIKey">API Key · Gateway Token</label>
                     <div class="config-input-actions config-token-actions">
                       <input id="clientAPIKey" type="password" value="" readonly autocomplete="off" spellcheck="false" aria-describedby="clientTokenHint">
-                      <button id="toggleTokenButton" class="button button-secondary button-compact" type="button" aria-label="显示 Bridge Token" aria-pressed="false" disabled><span data-lucide="eye" class="token-visibility-icon"></span><span class="button-label">显示</span></button>
-                      <button id="copyAPIKeyButton" class="button button-secondary button-compact" type="button" aria-label="复制 Bridge Token" disabled><span data-lucide="copy"></span><span>复制</span></button>
+                      <button id="toggleTokenButton" class="button button-secondary button-compact" type="button" aria-label="显示 Gateway Token" aria-pressed="false" disabled><span data-lucide="eye" class="token-visibility-icon"></span><span class="button-label">显示</span></button>
+                      <button id="copyAPIKeyButton" class="button button-secondary button-compact" type="button" aria-label="复制 Gateway Token" disabled><span data-lucide="copy"></span><span>复制</span></button>
                     </div>
                     <small id="clientTokenHint">Token 默认遮罩，只通过本机同源接口读取，响应不缓存。</small>
                   </div>
@@ -373,7 +373,7 @@
                 </div>
 
                 <div class="client-config-footer">
-                  <p id="clientConfigStatus" class="client-config-status" role="status">正在读取 Model Bridge 客户端配置</p>
+                  <p id="clientConfigStatus" class="client-config-status" role="status">正在读取 Gateway 客户端配置</p>
                   <div class="client-config-buttons">
                     <button id="copyFullConfigButton" class="button button-secondary" type="button" aria-label="复制完整 CC Switch 配置" disabled><span data-lucide="copy"></span><span>复制完整配置</span></button>
                     <button id="importCCSwitchButton" class="button button-primary" type="button" disabled><span data-lucide="file-input"></span><span>导入为新 Provider</span></button>

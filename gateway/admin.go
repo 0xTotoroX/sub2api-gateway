@@ -435,7 +435,7 @@ func (g *Gateway) handleAdminClientConfig(w http.ResponseWriter, r *http.Request
 	cfg := g.snapshotConfig()
 	control := g.snapshotRouteControlState()
 	writeJSON(w, http.StatusOK, adminClientConfigResponse{
-		ProviderName:       "Sub2API Bridge",
+		ProviderName:       "Sub2API Gateway",
 		BaseURL:            adminBaseURL(r),
 		APIKey:             cfg.RouterToken,
 		DefaultModel:       adminDefaultModel(cfg, control),

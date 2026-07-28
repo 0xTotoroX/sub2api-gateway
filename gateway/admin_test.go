@@ -282,7 +282,7 @@ func TestAdminClientConfigReturnsCCSwitchSettings(t *testing.T) {
 	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
 		t.Fatal(err)
 	}
-	if response.ProviderName != "Sub2API Bridge" || response.BaseURL != "http://127.0.0.1:4000/v1" {
+	if response.ProviderName != "Sub2API Gateway" || response.BaseURL != "http://127.0.0.1:4000/v1" {
 		t.Fatalf("provider settings = %#v", response)
 	}
 	if response.APIKey != "router-secret" || response.DefaultModel != "gpt-5.6-terra" {
@@ -361,7 +361,7 @@ func TestAdminWebServesEmbeddedAssetsWithSecurityHeaders(t *testing.T) {
 				}
 			}
 			for _, marker := range []string{
-				`<title>Sub2API Model Bridge</title>`,
+				`<title>Sub2API Gateway</title>`,
 				`href="#overview" data-section-link aria-current="location"`,
 				`href="/admin/icon.svg" type="image/svg+xml"`,
 				`src="/admin/icons.js" defer`,
@@ -373,14 +373,14 @@ func TestAdminWebServesEmbeddedAssetsWithSecurityHeaders(t *testing.T) {
 				`<label for="settingsUpstreamURL">Sub2API Base URL</label>`,
 				`<details id="clientSetupDetails"`,
 				`<h3 id="topologyHeading">Sub2API 接入，CC Switch 使用</h3>`,
-				`<p>Sub2API → Bridge → CC Switch</p>`,
+				`<p>Sub2API → Gateway → CC Switch</p>`,
 				`data-theme-option="auto"`,
 				`data-theme-option="light"`,
 				`data-theme-option="dark"`,
 				`class="toolbar-action refresh-button"`,
-				`<small>Base URL、Bridge Token 与一键导入</small>`,
+				`<small>Base URL、Gateway Token 与一键导入</small>`,
 				`<label for="clientBaseURL">Base URL</label>`,
-				`<label for="clientAPIKey">API Key · Bridge Token</label>`,
+				`<label for="clientAPIKey">API Key · Gateway Token</label>`,
 			} {
 				if !strings.Contains(body, marker) {
 					t.Errorf("%s missing admin markup %q", target, marker)
@@ -412,7 +412,7 @@ func TestAdminWebServesEmbeddedAssetsWithSecurityHeaders(t *testing.T) {
 					t.Errorf("%s client setup disclosure/token dialog mismatch", target)
 				}
 			}
-			if strings.Contains(body, `<summary>\n                <span>\n                  <strong>查看接入配置</strong>\n                  <small>Base URL、Bridge Token 与一键导入</small>\n                </span>\n                <svg`) {
+			if strings.Contains(body, `<summary>\n                <span>\n                  <strong>查看接入配置</strong>\n                  <small>Base URL、Gateway Token 与一键导入</small>\n                </span>\n                <svg`) {
 				t.Errorf("%s client setup summary contains a redundant inline chevron", target)
 			}
 		}
@@ -518,7 +518,7 @@ func TestAdminWebServesEmbeddedAssetsWithSecurityHeaders(t *testing.T) {
 			}
 		}
 		if target == "/admin/icon.svg" {
-			for _, marker := range []string{`<title id="title">Sub2API Model Bridge</title>`, `stroke="#fff"`, `M32 27L37 32L32 37L27 32Z`} {
+			for _, marker := range []string{`<title id="title">Sub2API Gateway</title>`, `stroke="#fff"`, `M32 27L37 32L32 37L27 32Z`} {
 				if !strings.Contains(body, marker) {
 					t.Errorf("%s missing icon marker %q", target, marker)
 				}
