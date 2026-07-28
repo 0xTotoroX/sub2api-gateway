@@ -18,8 +18,8 @@ exact source Group.
 >
 > Composite Groups bind provider accounts into one Sub2API group, resolve a
 > requested model to a concrete provider, and can publish a curated
-> `/v1/models` list to downstream clients. This covers the primary reason this
-> the Gateway was created: one downstream provider with a manageable multi-model
+> `/v1/models` list to downstream clients. This covers the primary reason the
+> Gateway was created: one downstream provider with a manageable multi-model
 > catalog.
 >
 > This is not a claim of complete behavioral equivalence. The Gateway still
